@@ -1,0 +1,161 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: David Rios <david.rios.gomes@gmail.com>
+Date: Tue, 24 Nov 2026 14:49:37 -0300
+Subject: [PATCH] wl_shm: allocate shm buffers from a file descriptor on Darwin
+
+SHMBufSurfaceRGBA handed ipc::shared_memory's platform handle to
+wl_shm_create_pool() as the pool's file descriptor. On Darwin that handle is
+a Mach send right (UniqueMachSendRight), which converts silently to an int:
+it compiled, and sent the compositor a garbage descriptor.
+
+Under XP_DARWIN the surface now allocates its own memory: an unlinked POSIX
+shm object (shm_open with O_EXCL, then shm_unlink), sized with ftruncate()
+and mapped MAP_SHARED. Darwin shm objects can't be written with write(2) or
+mapped MAP_PRIVATE, so ftruncate and MAP_SHARED are the only operations used;
+the compositor maps the pool MAP_SHARED too. libwayland duplicates the
+descriptor when the request is sent, so it is closed right after.
+---
+ widget/gtk/SHMBufSurface.cpp | 69 +++++++++++++++++++++++++++++++++++-
+ widget/gtk/SHMBufSurface.h   |  9 +++++
+ 2 files changed, 77 insertions(+), 1 deletion(-)
+
+diff --git a/widget/gtk/SHMBufSurface.cpp b/widget/gtk/SHMBufSurface.cpp
+index d3789bad5c..ddf61013e7 100644
+--- a/widget/gtk/SHMBufSurface.cpp
++++ b/widget/gtk/SHMBufSurface.cpp
+@@ -8,14 +8,18 @@
+ #include <fcntl.h>
+ #include <string.h>
+ #include <sys/mman.h>
++#include <unistd.h>
+ 
+ #include "GLContextEGL.h"
+ #include "GLContextProvider.h"
+ #include "GLUploadHelpers.h"
+ #include "ImageContainer.h"
+ #include "gfxPlatform.h"
++#include "mozilla/Atomics.h"
+ #include "mozilla/ScopeExit.h"
++#include "mozilla/Sprintf.h"
+ #include "mozilla/gfx/Tools.h"
++#include "nsPrintfCString.h"
+ #include "mozilla/ipc/SharedMemoryHandle.h"
+ #include "mozilla/ipc/SharedMemoryMapping.h"
+ #include "mozilla/layers/ImageDataSerializer.h"
+@@ -55,7 +59,9 @@ void* SHMBufSurface::GetImageData() {
+   if (mBuffer) {
+     return mBuffer;
+   }
+-#ifdef MOZ_WAYLAND
++#if defined(MOZ_WAYLAND) && defined(XP_DARWIN)
++  return mShmAddr;
++#elif defined(MOZ_WAYLAND)
+   if (!mShm) {
+     mShm = mShmHandle.Map();
+     if (!mShm) {
+@@ -78,8 +84,57 @@ SHMBufSurface::SHMBufSurface() {
+ SHMBufSurface::~SHMBufSurface() {
+   LOGDMABUF("SHMBufSurface::~SHMBufSurface()");
+   ReleaseTextures();
++#if defined(MOZ_WAYLAND) && defined(XP_DARWIN)
++  if (mShmAddr) {
++    munmap(mShmAddr, mShmSize);
++  }
++#endif
+ }
+ 
++#if defined(MOZ_WAYLAND) && defined(XP_DARWIN)
++// An unlinked POSIX shm object of aSize bytes, mapped MAP_SHARED into
++// mShmAddr. Darwin shm objects can only be sized with ftruncate() (not
++// written) and only mapped MAP_SHARED, which is all wl_shm needs. On success
++// *aFd is the descriptor to hand to wl_shm_create_pool(); the caller closes it.
++bool SHMBufSurface::AllocateShm(size_t aSize, int* aFd) {
++  static Atomic<uint32_t> sSerial(0);
++  int fd = -1;
++  for (int attempt = 0; attempt < 16 && fd < 0; attempt++) {
++    // PSHMNAMLEN is 31 on Darwin.
++    char name[32];
++    SprintfLiteral(name, "/moz-wl-%d-%u", getpid(), uint32_t(sSerial++));
++    fd = shm_open(name, O_RDWR | O_CREAT | O_EXCL, 0600);
++    if (fd >= 0) {
++      shm_unlink(name);
++    } else if (errno != EEXIST) {
++      break;
++    }
++  }
++  if (fd < 0) {
++    NS_WARNING(nsPrintfCString("SHMBufSurface: shm_open failed: %s",
++                               strerror(errno))
++                   .get());
++    return false;
++  }
++  fcntl(fd, F_SETFD, FD_CLOEXEC);
++  if (ftruncate(fd, off_t(aSize)) < 0) {
++    NS_WARNING("SHMBufSurface: ftruncate failed");
++    close(fd);
++    return false;
++  }
++  void* addr = mmap(nullptr, aSize, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++  if (addr == MAP_FAILED) {
++    NS_WARNING("SHMBufSurface: mmap failed");
++    close(fd);
++    return false;
++  }
++  mShmAddr = addr;
++  mShmSize = aSize;
++  *aFd = fd;
++  return true;
++}
++#endif
++
+ bool SHMBufSurface::CreateTexture(mozilla::gl::GLContext* aGLContext,
+                                   int aPlane) {
+   MOZ_DIAGNOSTIC_ASSERT(aGLContext);
+@@ -184,6 +239,17 @@ bool SHMBufSurfaceRGBA::CreateImpl(const IntSize& aSize,
+   mStrides[0] = GetWidth() * GetFormatBPP();
+   const int size = GetStride() * GetHeight();
+ 
++#  ifdef XP_DARWIN
++  int fd = -1;
++  if (!AllocateShm(size, &fd)) {
++    NS_WARNING("SHMBufSurfaceRGBA: Unable to allocate shared memory!");
++    return false;
++  }
++  // libwayland duplicates the descriptor when it sends the request.
++  mShmPool = WUniquePtr<wl_shm_pool>(
++      wl_shm_create_pool(waylandDisplay->GetShm(), fd, size));
++  close(fd);
++#  else
+   mShmHandle = ipc::shared_memory::Create(size);
+   if (!mShmHandle) {
+     NS_WARNING("SHMBufSurfaceRGBA: Unable to allocate shared memory!");
+@@ -192,6 +258,7 @@ bool SHMBufSurfaceRGBA::CreateImpl(const IntSize& aSize,
+   mShmPool = WUniquePtr<wl_shm_pool>(
+       wl_shm_create_pool(waylandDisplay->GetShm(),
+                          mShmHandle.Clone().TakePlatformHandle().get(), size));
++#  endif
+   if (!mShmPool) {
+     NS_WARNING("SHMBufSurfaceRGBA: Unable to allocate shared memory pool!");
+     return false;
+diff --git a/widget/gtk/SHMBufSurface.h b/widget/gtk/SHMBufSurface.h
+index 54a30e9628..d0bac85a92 100644
+--- a/widget/gtk/SHMBufSurface.h
++++ b/widget/gtk/SHMBufSurface.h
+@@ -63,8 +63,17 @@ class SHMBufSurface : public BufferSurface {
+   // CPU-accessible buffer we can draw into. The shared memory pool is created
+   // and owned directly by the surface.
+   mozilla::WUniquePtr<wl_shm_pool> mShmPool;
++#  ifdef XP_DARWIN
++  // On Darwin a shared memory handle is a Mach send right, not a file
++  // descriptor, and wl_shm needs a descriptor: the surface maps an unlinked
++  // POSIX shm object itself (AllocateShm()).
++  bool AllocateShm(size_t aSize, int* aFd);
++  void* mShmAddr = nullptr;
++  size_t mShmSize = 0;
++#  else
+   mozilla::ipc::MutableSharedMemoryHandle mShmHandle;
+   mozilla::ipc::SharedMemoryMapping mShm;
++#  endif
+ #endif
+ };
+ 

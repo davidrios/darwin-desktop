@@ -1,0 +1,26 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: David Rios <david.rios.gomes@gmail.com>
+Date: Sun, 20 Dec 2026 10:06:22 -0300
+Subject: [PATCH] BufferSurface: include WidgetUtilsGtk.h for
+ GdkIsWaylandDisplay
+
+widget/gtk/BufferSurface.cpp (new in 162) calls GdkIsWaylandDisplay()
+without including mozilla/WidgetUtilsGtk.h, which declares it; it built
+only when unified compilation put it after a file that includes the header.
+The Darwin build groups the sources differently.
+---
+ widget/gtk/BufferSurface.cpp | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/widget/gtk/BufferSurface.cpp b/widget/gtk/BufferSurface.cpp
+index caf62b90e5..43eb284209 100644
+--- a/widget/gtk/BufferSurface.cpp
++++ b/widget/gtk/BufferSurface.cpp
+@@ -17,6 +17,7 @@
+ #include "GLContextEGL.h"
+ #include "GLContextProvider.h"
+ #include "ScopedGLHelpers.h"
++#include "mozilla/WidgetUtilsGtk.h"
+ #include "mozilla/widget/DMABufDevice.h"
+ 
+ using namespace mozilla;

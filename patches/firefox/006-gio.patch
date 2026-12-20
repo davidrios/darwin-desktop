@@ -1,0 +1,168 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: David Rios <david.rios.gomes@gmail.com>
+Date: Tue, 24 Nov 2026 14:57:34 -0300
+Subject: [PATCH] GIO: no GDesktopAppInfo on Darwin
+
+GLib doesn't build GDesktopAppInfo on Darwin (its GAppInfo there is
+GOsxAppInfo, backed by Launch Services), so <gio/gdesktopappinfo.h> doesn't
+exist. Its uses are guarded with XP_DARWIN:
+
+- widget/gtk/GRefPtr.h, nsApplicationChooser.cpp: the include and the
+  GRefPtr traits.
+- nsIconChannel: moz-icon://<desktop id> finds no icon; the MIME type
+  fallback below still applies.
+- nsGIOService::CreateHandlerAppFromAppId: not available.
+- nsGIOService::CreateAppFromExecutable ("open with" a chosen program,
+  built from a key file): not implemented, as on OpenBSD.
+- nsGNOMEShellService::GetDesktopEntryStatus: the entry is reported absent.
+
+The same GLib limitation is patched in GTK 3 (patches/gtk3/001) and waybar
+(patches/waybar/002).
+---
+ browser/components/shell/nsGNOMEShellService.cpp |  5 +++++
+ image/decoders/icon/gtk/nsIconChannel.cpp        |  7 ++++++-
+ toolkit/system/gnome/nsGIOService.cpp            | 12 ++++++++++--
+ widget/gtk/GRefPtr.h                             |  7 ++++++-
+ widget/gtk/nsApplicationChooser.cpp              |  4 +++-
+ 5 files changed, 30 insertions(+), 5 deletions(-)
+
+diff --git a/browser/components/shell/nsGNOMEShellService.cpp b/browser/components/shell/nsGNOMEShellService.cpp
+index 05ff5f690e..04e3cf8766 100644
+--- a/browser/components/shell/nsGNOMEShellService.cpp
++++ b/browser/components/shell/nsGNOMEShellService.cpp
+@@ -465,6 +465,10 @@ NS_IMETHODIMP nsGNOMEShellService::GetDesktopEntryStatus(
+     nsIGNOMEShellService::DesktopEntryStatus* aResult) {
+   NS_ENSURE_ARG_POINTER(aResult);
+ 
++#ifdef XP_DARWIN
++  *aResult = nsIGNOMEShellService::DESKTOP_ENTRY_ABSENT;
++  return NS_OK;
++#else
+   RefPtr<GDesktopAppInfo> appinfo =
+       dont_AddRef(g_desktop_app_info_new(PromiseFlatCString(aDesktopId).get()));
+   if (!appinfo) {
+@@ -476,6 +480,7 @@ NS_IMETHODIMP nsGNOMEShellService::GetDesktopEntryStatus(
+   }
+ 
+   return NS_OK;
++#endif
+ }
+ 
+ using GIconPromise = MozPromise<RefPtr<GIcon>, GUniquePtr<GError>, true>;
+diff --git a/image/decoders/icon/gtk/nsIconChannel.cpp b/image/decoders/icon/gtk/nsIconChannel.cpp
+index a479b72422..dcaee6f510 100644
+--- a/image/decoders/icon/gtk/nsIconChannel.cpp
++++ b/image/decoders/icon/gtk/nsIconChannel.cpp
+@@ -4,7 +4,10 @@
+ 
+ #include "nsIconChannel.h"
+ 
+-#include <gio/gdesktopappinfo.h>
++// GLib on Darwin doesn't build GDesktopAppInfo (gio-unix's desktop entries).
++#ifndef XP_DARWIN
++#  include <gio/gdesktopappinfo.h>
++#endif
+ #include <gio/gio.h>
+ #include <gtk/gtk.h>
+ #include <stdlib.h>
+@@ -188,11 +191,13 @@ static nsresult GetIconWithGIO(nsIMozIconURI* aIconURI, ByteBuf* aDataOut) {
+ 
+     appId = Substring(appId, sizeof("moz-icon:/"));
+ 
++#ifndef XP_DARWIN
+     RefPtr<GDesktopAppInfo> app_info =
+         dont_AddRef(g_desktop_app_info_new(appId.get()));
+     if (app_info) {
+       icon = g_app_info_get_icon((GAppInfo*)app_info.get());
+     }
++#endif
+   }
+ 
+   // Try to get icon by using MIME type
+diff --git a/toolkit/system/gnome/nsGIOService.cpp b/toolkit/system/gnome/nsGIOService.cpp
+index c4e0cb0da7..857704e89d 100644
+--- a/toolkit/system/gnome/nsGIOService.cpp
++++ b/toolkit/system/gnome/nsGIOService.cpp
+@@ -23,7 +23,10 @@
+ #include <gio/gio.h>
+ #include <glib.h>
+ #include <gtk/gtk.h>
+-#include <gio/gdesktopappinfo.h>
++// GLib on Darwin doesn't build GDesktopAppInfo (gio-unix's desktop entries).
++#ifndef XP_DARWIN
++#  include <gio/gdesktopappinfo.h>
++#endif
+ #ifdef MOZ_ENABLE_DBUS
+ #  include <fcntl.h>
+ #  include <dlfcn.h>
+@@ -1245,6 +1248,9 @@ nsGIOService::CreateHandlerAppFromAppId(const char* aAppId,
+                                         nsIGIOHandlerApp** aResult) {
+   LOG("nsGIOService::CreateHandlerAppFromAppId() %s", aAppId);
+ 
++#ifdef XP_DARWIN
++  return NS_ERROR_NOT_AVAILABLE;
++#else
+   RefPtr<GAppInfo> appInfo =
+       dont_AddRef((GAppInfo*)g_desktop_app_info_new(aAppId));
+   if (!appInfo) {
+@@ -1256,6 +1262,7 @@ nsGIOService::CreateHandlerAppFromAppId(const char* aAppId,
+ 
+   mozApp.forget(aResult);
+   return NS_OK;
++#endif
+ }
+ 
+ /**
+@@ -1325,9 +1332,10 @@ nsGIOService::CreateAppFromExecutable(nsIFile* aExecutable,
+   NS_ENSURE_ARG(aExecutable);
+   *aAppInfo = nullptr;
+ 
+-#ifdef __OpenBSD__
++#if defined(__OpenBSD__) || defined(XP_DARWIN)
+   // g_app_info_launch_uris_openbsd() runs g_app_info_get_executable(), the Exec
+   // key up to its first space, with the path of a file URI only.
++  // GLib on Darwin has no GDesktopAppInfo to build one from a key file.
+   return NS_ERROR_NOT_IMPLEMENTED;
+ #else
+   nsAutoCString path;
+diff --git a/widget/gtk/GRefPtr.h b/widget/gtk/GRefPtr.h
+index f054a0cc7a..bfa49eca42 100644
+--- a/widget/gtk/GRefPtr.h
++++ b/widget/gtk/GRefPtr.h
+@@ -8,7 +8,10 @@
+ // Allows to use RefPtr<T> with various kinds of GObjects
+ 
+ #include <gdk/gdk.h>
+-#include <gio/gdesktopappinfo.h>
++// GLib on Darwin doesn't build GDesktopAppInfo (gio-unix's desktop entries).
++#ifndef XP_DARWIN
++#  include <gio/gdesktopappinfo.h>
++#endif
+ #include <gio/gio.h>
+ #include <gtk/gtk.h>
+ 
+@@ -40,7 +43,9 @@ GOBJECT_TRAITS(GSimpleAction)
+ GOBJECT_TRAITS(GSimpleActionGroup)
+ GOBJECT_TRAITS(GDBusProxy)
+ GOBJECT_TRAITS(GAppInfo)
++#ifndef XP_DARWIN
+ GOBJECT_TRAITS(GDesktopAppInfo)
++#endif
+ GOBJECT_TRAITS(GAppLaunchContext)
+ GOBJECT_TRAITS(GdkDragContext)
+ GOBJECT_TRAITS(GDBusMessage)
+diff --git a/widget/gtk/nsApplicationChooser.cpp b/widget/gtk/nsApplicationChooser.cpp
+index 4976f4f3d6..4309c40cbc 100644
+--- a/widget/gtk/nsApplicationChooser.cpp
++++ b/widget/gtk/nsApplicationChooser.cpp
+@@ -4,7 +4,9 @@
+ 
+ #include "nsApplicationChooser.h"
+ 
+-#include <gio/gdesktopappinfo.h>
++#ifndef XP_DARWIN
++#  include <gio/gdesktopappinfo.h>
++#endif
+ #include <gtk/gtk.h>
+ 
+ #include <utility>

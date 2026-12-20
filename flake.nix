@@ -40,6 +40,7 @@
           vte
           session
           ;
+        firefox = dw.firefox-unwrapped;
         default = dw.compositor;
       };
 

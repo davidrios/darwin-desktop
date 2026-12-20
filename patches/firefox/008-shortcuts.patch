@@ -1,0 +1,1276 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: David Rios <david.rios.gomes@gmail.com>
+Date: Tue, 24 Nov 2026 15:00:59 -0300
+Subject: [PATCH] Shortcuts: Linux behaviour with the GTK toolkit on Darwin
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Apps in the session use Linux shortcuts: Ctrl is the accelerator, Alt
+opens menus, left Option is Alt and right Option is AltGr; Cmd belongs to
+the compositor and reaches clients as Super (docs/decisions.md,
+2026-11-20). Sites where XP_MACOSX means "Mac keyboard and UI conventions"
+move to MOZ_WIDGET_COCOA:
+
+- widget/WidgetEventImpl.cpp: the accel fallback (Ctrl, not Meta), drag
+  modifiers, key-to-code tables (Insert, not Help).
+- widget/TextEvents.h: Alt isn't ignored for keypress (Option is AltGr
+  only on Cocoa).
+- dom/xul/MenuBarListener.cpp: F10 and Alt menu access.
+- dom/events/EventStateManager.cpp: CGEventSourceButtonState (queries the
+  macOS session's mouse) and eMouseActivate are Cocoa's.
+- layout: nsXULPopupManager (native menus, menulist position, Alt+Up/Down,
+  F10), nsMenuPopupFrame (flip rules), nsFrameSelection (Ctrl+click,
+  selection cache for Services), nsSliderFrame (Shift inverts click-to-scroll).
+- toolkit/locales/jar.mn: the unix platformKeys (Ctrl+, not ⌘ glyphs);
+  ManifestParser withholds "likeunix" from Darwin, so the toolkit picks it.
+- intl/l10n/rust/fluent-ffi: PLATFORM() is "linux" for gtk on macOS, so
+  .ftl shortcut keys and labels take the Linux variants. The toolkit reaches
+  Rust through a new MOZ_WIDGET_TOOLKIT constant in mozbuild::config.
+- Preprocessed XHTML (browser-sets, browser-menubar, context menu, places,
+  page info and others) and firefox.js UI prefs (hidden window, fullscreen
+  autohide, wheel actions, swipe icons, app menu, temp file cleanup).
+  AppConstants.platform is already "linux".
+
+Kept as OS: low-memory polling, the sandbox level, the Firefox bridge.
+The ui.key.* defaults in StaticPrefList.yaml are overridden by the
+package's prefs (nix/pkgs/firefox.nix).
+
+Also browser/components/BrowserComponents.manifest (ASWebAuthSessionService
+startup hooks, Cocoa-only module), browser/base/jar.mn (hiddenWindowMac) and
+toolkit/content/jar.mn (macWindowMenu.js).
+---
+ Cargo.lock                                    |  1 +
+ browser/app/profile/firefox.js                | 16 ++++----
+ browser/base/content/aboutDialog.xhtml        |  4 +-
+ .../base/content/appmenu-viewcache.inc.xhtml  |  4 +-
+ .../base/content/browser-context.inc.xhtml    |  4 +-
+ .../base/content/browser-menubar.inc.xhtml    | 28 +++++++-------
+ browser/base/content/browser-sets.inc.xhtml   | 38 +++++++++----------
+ browser/base/content/pageinfo/pageInfo.xhtml  |  4 +-
+ .../base/content/swipe-navigation.inc.xhtml   |  2 +-
+ browser/base/jar.mn                           |  2 +-
+ browser/components/BrowserComponents.manifest |  2 +-
+ .../content/customizeMode.inc.xhtml           |  4 +-
+ .../content/contentAreaDownloadsView.xhtml    |  2 +-
+ .../places/content/historySidebar.xhtml       |  2 +-
+ .../components/places/content/places.xhtml    | 12 +++---
+ .../dialogs/siteDataRemoveSelected.xhtml      |  2 +-
+ .../shell/content/setDesktopBackground.xhtml  |  8 ++--
+ build/rust/mozbuild/generate_buildconfig.py   |  1 +
+ dom/events/EventStateManager.cpp              | 10 ++---
+ dom/xul/MenuBarListener.cpp                   |  6 +--
+ intl/l10n/rust/fluent-ffi/Cargo.toml          |  1 +
+ intl/l10n/rust/fluent-ffi/src/bundle.rs       |  6 ++-
+ layout/generic/nsFrameSelection.cpp           |  6 +--
+ layout/xul/nsMenuPopupFrame.cpp               |  4 +-
+ layout/xul/nsSliderFrame.cpp                  |  2 +-
+ layout/xul/nsXULPopupManager.cpp              | 14 +++----
+ .../pictureinpicture/content/player.xhtml     |  4 +-
+ toolkit/content/aboutSupport.xhtml            |  4 +-
+ toolkit/content/jar.mn                        |  2 +-
+ toolkit/locales/jar.mn                        |  5 +++
+ .../profile/content/createProfileWizard.xhtml |  2 +-
+ .../profile/content/profileSelection.xhtml    |  4 +-
+ widget/TextEvents.h                           |  2 +-
+ widget/WidgetEventImpl.cpp                    | 36 +++++++++---------
+ 34 files changed, 128 insertions(+), 116 deletions(-)
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 2fe4465777..9914760771 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -2499,6 +2499,7 @@ dependencies = [
+  "fluent-pseudo",
+  "fluent-syntax",
+  "intl-memoizer",
++ "mozbuild",
+  "nsstring",
+  "thin-vec",
+  "unic-langid",
+diff --git a/browser/app/profile/firefox.js b/browser/app/profile/firefox.js
+index cf1a2392c5..f02c92f28b 100644
+--- a/browser/app/profile/firefox.js
++++ b/browser/app/profile/firefox.js
+@@ -18,7 +18,7 @@
+   #endif
+ #endif
+ 
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+   pref("browser.hiddenWindowChromeURL", "chrome://browser/content/hiddenWindowMac.xhtml");
+ #endif
+ 
+@@ -205,7 +205,7 @@ pref("app.update.langpack.enabled", true);
+   pref("app.update.background.allowUpdatesForUnelevatedInstallations", false);
+ #endif
+ 
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+   // If set to true, Firefox will automatically restart if it is left running
+   // with no browser windows open.
+   pref("app.update.noWindowAutoRestart.enabled", true);
+@@ -386,7 +386,7 @@ pref("browser.warnOnQuit", true);
+ #endif
+ 
+ // TODO bug 1702563: Renable fullscreen autohide by default on macOS.
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+   pref("browser.fullscreen.autohide", false);
+ #else
+   pref("browser.fullscreen.autohide", true);
+@@ -982,7 +982,7 @@ pref("browser.download.alwaysOpenPanel", true);
+ //   2 - Remove the download from both session list and history.
+ pref("browser.download.clearHistoryOnDelete", 0);
+ 
+-#ifndef XP_MACOSX
++#ifndef MOZ_WIDGET_COCOA
+   pref("browser.helperApps.deleteTempFileOnExit", true);
+ #endif
+ 
+@@ -1138,7 +1138,7 @@ pref("browser.link.open_newwindow.restriction", 2);
+ // window.open arguments) when the browser is in fullscreen mode.
+ // We set this differently on Mac because the fullscreen implementation there is
+ // different.
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+   pref("browser.link.open_newwindow.disabled_in_fullscreen", true);
+ #else
+   pref("browser.link.open_newwindow.disabled_in_fullscreen", false);
+@@ -1467,7 +1467,7 @@ pref("browser.history_swipe_animation.disabled", false);
+ // 3: Zoom in or out (reflowing zoom).
+ // 4: Treat vertical wheel as horizontal scroll
+ // 5: Zoom in or out (pinch zoom).
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+   // On macOS, if the wheel has one axis only, shift+wheel comes through as a
+   // horizontal scroll event. Thus, we can't assign anything other than normal
+   // scrolling to shift+wheel.
+@@ -3786,7 +3786,7 @@ pref("browser.pdfjs.feature-tour", "{\"screen\":\"\",\"complete\":false}");
+ // `navigation-icon-{min|max}-radius` is the minimum or the maximum radius of
+ // the icon's outer circle size in response to the user's swipe gesture.  `-1`
+ // means that the circle radius never changes.
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+   pref("browser.swipe.navigation-icon-start-position", -20);
+   pref("browser.swipe.navigation-icon-end-position", 0);
+   pref("browser.swipe.navigation-icon-min-radius", -1);
+@@ -3991,6 +3991,6 @@ pref("browser.referrals.pingSubmitted", false);
+ // When enabled, Firefox ignores the distribution.ini file if global.id is MozillaOnline.
+ pref("distribution.mozillaonline.ignore", true);
+ 
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+   pref("browser.macAppMenu.setAsDefaultShown", false);
+ #endif
+diff --git a/browser/base/content/aboutDialog.xhtml b/browser/base/content/aboutDialog.xhtml
+index 6effd77609..9f7927a8bd 100644
+--- a/browser/base/content/aboutDialog.xhtml
++++ b/browser/base/content/aboutDialog.xhtml
+@@ -10,13 +10,13 @@
+         xmlns="http://www.mozilla.org/keymaster/gatekeeper/there.is.only.xul"
+         id="aboutDialog"
+         windowtype="Browser:About"
+-#ifndef XP_MACOSX
++#ifndef MOZ_WIDGET_COCOA
+         data-l10n-id="aboutDialog-title"
+ #endif
+         role="dialog"
+         aria-describedby="version distribution distributionId communityDesc contributeDesc trademark"
+         >
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+ #include macWindow.inc.xhtml
+ #else
+   <script src="chrome://browser/content/utilityOverlay.js"/>
+diff --git a/browser/base/content/appmenu-viewcache.inc.xhtml b/browser/base/content/appmenu-viewcache.inc.xhtml
+index 4766fb5ca5..3e2aa2dac5 100644
+--- a/browser/base/content/appmenu-viewcache.inc.xhtml
++++ b/browser/base/content/appmenu-viewcache.inc.xhtml
+@@ -206,7 +206,7 @@
+       <toolbarbutton id="appMenu-settings-button"
+                      class="subviewbutton"
+                      data-l10n-id="appmenuitem-settings"
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+                      key="key_preferencesCmdMac"
+ #endif
+                      />
+@@ -227,7 +227,7 @@
+                      command="cmd_openReferrals"
+                      type="open-to-new"
+                      hidden="true"/>
+-#ifndef XP_MACOSX
++#ifndef MOZ_WIDGET_COCOA
+       <toolbarseparator/>
+       <toolbarbutton id="appMenu-quit-button2"
+                      class="subviewbutton"
+diff --git a/browser/base/content/browser-context.inc.xhtml b/browser/base/content/browser-context.inc.xhtml
+index 3b1e292a8e..28e86217d3 100644
+--- a/browser/base/content/browser-context.inc.xhtml
++++ b/browser/base/content/browser-context.inc.xhtml
+@@ -4,7 +4,7 @@
+ 
+ <script src="chrome://browser/content/browser-context.js" hidden="true" />
+ 
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+       <menuitem id="context-back"
+                 data-l10n-id="main-context-menu-back-mac"
+                 command="Browser:BackOrBackDuplicate"/>
+@@ -272,7 +272,7 @@
+                 data-l10n-id="main-context-menu-image-set-image-as-background"
+                 />
+       <menuseparator id="context-sep-sharing"/>
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+       <menuitem id="context-bookmarkpage"
+                 data-l10n-id="main-context-menu-bookmark-page-mac"
+                 />
+diff --git a/browser/base/content/browser-menubar.inc.xhtml b/browser/base/content/browser-menubar.inc.xhtml
+index 13494ad741..7d6e75eb72 100644
+--- a/browser/base/content/browser-menubar.inc.xhtml
++++ b/browser/base/content/browser-menubar.inc.xhtml
+@@ -45,7 +45,7 @@
+       <menuitem id="menu_savePage"
+                 key="key_savePage"
+                 command="Browser:SavePage" data-l10n-id="menu-file-save-page"/>
+-#if !defined(XP_MACOSX) || defined(MOZ_PROXY_BYPASS_PROTECTION)
++#if !defined(MOZ_WIDGET_COCOA) || defined(MOZ_PROXY_BYPASS_PROTECTION)
+       <menuitem id="menu_sendLink"
+                 command="Browser:SendLink" data-l10n-id="menu-file-email-link"/>
+ #endif
+@@ -67,7 +67,7 @@
+                 observes="cmd_toggleOfflineStatus"
+                 data-l10n-id="menu-file-go-offline"/>
+       <menuitem id="menu_FileQuitItem"
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+                 data-l10n-id="menu-quit-mac"
+ #else
+                 data-l10n-id="menu-quit"
+@@ -119,7 +119,7 @@
+                 command="cmd_switchTextDirection"
+                 key="key_switchTextDirection"
+                 hidden="true" data-l10n-id="menu-edit-bidi-switch-text-direction"/>
+-#if defined(XP_UNIX) && !defined(XP_MACOSX)
++#if defined(XP_UNIX) && !defined(MOZ_WIDGET_COCOA)
+       <menuseparator/>
+       <menuitem id="menu_preferences" data-l10n-id="menu-settings" />
+ #endif
+@@ -173,7 +173,7 @@
+                 disabled="true"
+                 data-l10n-id="menu-view-repair-text-encoding"/>
+       <menuseparator/>
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+       <menuitem id="enterFullScreenItem"
+                 key="key_enterFullScreen"
+                 data-l10n-id="menu-view-enter-full-screen"/>
+@@ -206,7 +206,7 @@
+ 
+   <menu id="history-menu" data-l10n-id="menu-history">
+     <menupopup id="historyMenuPopup"
+-#ifndef XP_MACOSX
++#ifndef MOZ_WIDGET_COCOA
+                placespopup="true"
+                is="places-popup"
+ #endif
+@@ -243,7 +243,7 @@
+       <menu id="historyUndoMenu"
+             disabled="true" data-l10n-id="menu-history-undo-menu">
+         <menupopup id="historyUndoPopup"
+-#ifndef XP_MACOSX
++#ifndef MOZ_WIDGET_COCOA
+                    placespopup="true"
+                    is="places-popup"
+ #endif
+@@ -252,7 +252,7 @@
+       <menu id="historyUndoWindowMenu"
+             disabled="true" data-l10n-id="menu-history-undo-window-menu">
+         <menupopup id="historyUndoWindowPopup"
+-#ifndef XP_MACOSX
++#ifndef MOZ_WIDGET_COCOA
+                    placespopup="true"
+                    is="places-popup"
+ #endif
+@@ -279,7 +279,7 @@
+ 
+   <menu id="bookmarksMenu" data-l10n-id="menu-bookmarks-menu">
+     <menupopup id="bookmarksMenuPopup"
+-#ifndef XP_MACOSX
++#ifndef MOZ_WIDGET_COCOA
+                placespopup="true"
+                is="places-popup"
+ #endif
+@@ -312,7 +312,7 @@
+             container="true"
+             data-l10n-id="menu-bookmarks-toolbar">
+         <menupopup id="bookmarksToolbarFolderPopup"
+-#ifndef XP_MACOSX
++#ifndef MOZ_WIDGET_COCOA
+                    placespopup="true"
+                    is="places-popup"
+ #endif
+@@ -323,7 +323,7 @@
+             container="true"
+             data-l10n-id="menu-bookmarks-other">
+         <menupopup id="otherBookmarksFolderPopup"
+-#ifndef XP_MACOSX
++#ifndef MOZ_WIDGET_COCOA
+                    placespopup="true"
+                    is="places-popup"
+ #endif
+@@ -335,7 +335,7 @@
+             container="true"
+             data-l10n-id="menu-bookmarks-mobile">
+         <menupopup id="mobileBookmarksFolderPopup"
+-#ifndef XP_MACOSX
++#ifndef MOZ_WIDGET_COCOA
+                    placespopup="true"
+                    is="places-popup"
+ #endif
+@@ -416,7 +416,7 @@
+ #endif
+     </menupopup>
+   </menu>
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+   <!-- Do not dynamically modify the Window menu and be careful when making static changes to it.
+   macOS adds extra functionality to this menu, such as a list of windows, which can break when
+   modifying this menu. See bug 1642138 and bug 1807697 for example. -->
+@@ -467,7 +467,7 @@
+       <menuitem id="helpSwitchDevice"
+                 data-l10n-id="menu-help-switch-device"
+                 appmenu-data-l10n-id="appmenu-help-switch-device"/>
+-#ifndef XP_MACOSX
++#ifndef MOZ_WIDGET_COCOA
+       <menuitem id="menu_referralsPage"
+                 image="chrome://browser/content/logos/share-firefox.svg"
+                 data-l10n-id="menu-referrals2"
+@@ -481,7 +481,7 @@
+       <menuitem id="helpPolicySupport" hidden="true"/>
+     </menupopup>
+   </menu>
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+ <!-- nsMenuBarX hides these and uses them to build the Application menu. -->
+ <!-- macOS 13 changed "Preferences" to "Settings" so one of these gets picked. -->
+   <box id="mac-application-menu-items" hidden="true">
+diff --git a/browser/base/content/browser-sets.inc.xhtml b/browser/base/content/browser-sets.inc.xhtml
+index 01ae38c20c..7a2fbab430 100644
+--- a/browser/base/content/browser-sets.inc.xhtml
++++ b/browser/base/content/browser-sets.inc.xhtml
+@@ -3,7 +3,7 @@
+ # file, You can obtain one at http://mozilla.org/MPL/2.0/.
+ 
+ #ifdef XP_UNIX
+-#ifndef XP_MACOSX
++#ifndef MOZ_WIDGET_COCOA
+ #define XP_GNOME 1
+ #endif
+ #endif
+@@ -50,7 +50,7 @@
+     <command id="cmd_find" />
+     <command id="cmd_findAgain" />
+     <command id="cmd_findPrevious" />
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+     <command id="cmd_findSelection" />
+ #endif
+     <command id="cmd_reportBrokenSite"/>
+@@ -126,7 +126,7 @@
+ #ifdef NIGHTLY_BUILD
+     <command id="windowRecordingCmd" />
+ #endif
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+     <command id="zoomWindow" data-l10n-id="window-zoom-command" />
+ #endif
+   </commandset>
+@@ -146,7 +146,7 @@
+          command="cmd_newNavigatorTabNoEvent" reserved="true"/>
+     <key id="focusURLBar" data-l10n-id="location-open-shortcut" command="Browser:OpenLocation"
+          modifiers="accel"/>
+-#ifndef XP_MACOSX
++#ifndef MOZ_WIDGET_COCOA
+     <key id="focusURLBar2" data-l10n-id="location-open-shortcut-alt" command="Browser:OpenLocation"
+          modifiers="alt"/>
+ #endif
+@@ -170,7 +170,7 @@
+ #
+     <key id="key_search" data-l10n-id="search-focus-shortcut" command="Tools:Search" modifiers="accel"/>
+     <key id="key_search2"
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+          data-l10n-id="find-shortcut"
+          modifiers="accel,alt"
+ #else
+@@ -223,7 +223,7 @@
+ 
+     <key keycode="VK_BACK" command="cmd_handleBackspace" reserved="false"/>
+     <key keycode="VK_BACK" command="cmd_handleShiftBackspace" modifiers="shift" reserved="false"/>
+-#ifndef XP_MACOSX
++#ifndef MOZ_WIDGET_COCOA
+     <key id="goBackKb"  keycode="VK_LEFT" command="Browser:Back" modifiers="alt"/>
+     <key id="goForwardKb"  keycode="VK_RIGHT" command="Browser:Forward" modifiers="alt"/>
+ #else
+@@ -236,7 +236,7 @@
+ #endif
+     <key id="goHome" keycode="VK_HOME" modifiers="alt"/>
+     <key id="key_reload2" keycode="VK_F5" command="Browser:Reload"/>
+-#ifndef XP_MACOSX
++#ifndef MOZ_WIDGET_COCOA
+     <key id="showAllHistoryKb" data-l10n-id="history-show-all-shortcut" command="Browser:ShowAllHistory" modifiers="accel,shift"/>
+     <key id="key_reload_skip_cache2" keycode="VK_F5" command="Browser:ReloadSkipCache" modifiers="accel"/>
+     <key id="key_enterFullScreen" keycode="VK_F11" command="View:FullScreen"/>
+@@ -260,7 +260,7 @@
+ #endif
+          disabled="true"/>
+ 
+-#ifndef XP_MACOSX
++#ifndef MOZ_WIDGET_COCOA
+     <key id="key_togglePictureInPicture" data-l10n-id="picture-in-picture-toggle-shortcut" command="View:PictureInPicture" modifiers="accel,shift"/>
+     <key                                 data-l10n-id="picture-in-picture-toggle-shortcut-alt" command="View:PictureInPicture" modifiers="accel,shift"/>
+ #else
+@@ -272,14 +272,14 @@
+     <key data-l10n-id="nav-reload-shortcut" command="Browser:ReloadSkipCache" modifiers="accel,shift" id="key_reload_skip_cache"/>
+     <key id="key_aboutProcesses" command="View:AboutProcesses" keycode="VK_ESCAPE" modifiers="shift"/>
+     <key id="key_viewSource" data-l10n-id="page-source-shortcut" command="View:PageSource" modifiers="accel"/>
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+     <key id="key_viewSourceSafari" data-l10n-id="page-source-shortcut-safari" command="View:PageSource" modifiers="accel,alt"/>
+ #endif
+     <key id="key_viewInfo" data-l10n-id="page-info-shortcut" command="View:PageInfo"   modifiers="accel"/>
+     <key id="key_find" data-l10n-id="find-shortcut" command="cmd_find" modifiers="accel"/>
+     <key id="key_findAgain" data-l10n-id="search-find-again-shortcut" command="cmd_findAgain" modifiers="accel"/>
+     <key id="key_findPrevious" data-l10n-id="search-find-again-shortcut" command="cmd_findPrevious" modifiers="accel,shift"/>
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+     <key id="key_findSelection" data-l10n-id="search-find-selection-shortcut" command="cmd_findSelection" modifiers="accel"/>
+ #endif
+     <key id="key_findAgain2" data-l10n-id="search-find-again-shortcut-alt" command="cmd_findAgain"/>
+@@ -299,13 +299,13 @@
+ 
+     <key id="key_stop" keycode="VK_ESCAPE" command="Browser:Stop"/>
+ 
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+     <key id="key_stop_mac" modifiers="accel" data-l10n-id="nav-stop-shortcut" command="Browser:Stop"/>
+ #endif
+ 
+     <key id="viewGenaiChatSidebarKb"
+          data-l10n-id="ai-chatbot-sidebar-shortcut"
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+          modifiers="control"
+ #else
+          modifiers="accel,alt"
+@@ -313,7 +313,7 @@
+          />
+     <key id="viewOpenTabsSidebarKb"
+          data-l10n-id="open-tabs-sidebar-shortcut2"
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+          modifiers="control"
+ #else
+          modifiers="accel,alt"
+@@ -321,7 +321,7 @@
+          />
+     <key id="toggleSidebarKb"
+          data-l10n-id="toggle-sidebar-shortcut"
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+          modifiers="control"
+ #else
+          modifiers="control,alt"
+@@ -329,7 +329,7 @@
+         />
+     <key id="key_gotoHistory"
+          data-l10n-id="history-sidebar-shortcut"
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+          modifiers="accel,shift"
+ #else
+          modifiers="accel"
+@@ -354,7 +354,7 @@
+     <key id="key_screenshot" data-l10n-id="screenshot-shortcut" command="Browser:Screenshot" modifiers="accel,shift"/>
+     <key id="key_searchTabs" data-l10n-id="search-tabs-shortcut" command="Browser:SearchTabs" modifiers="accel,shift"/>
+     <key id="key_sanitize" command="Tools:Sanitize" keycode="VK_DELETE" modifiers="accel,shift"/>
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+     <key id="key_sanitize_mac" command="Tools:Sanitize" keycode="VK_BACK" modifiers="accel,shift"/>
+ #endif
+     <key id="key_quitApplication" data-l10n-id="quit-app-shortcut"
+@@ -366,7 +366,7 @@
+ # On OS X, dark voodoo magic invokes the quit code for this key.
+ # So we're not adding the attribute on OSX because of backwards/add-on compat.
+ # See bug 1369909 for background on this.
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+          internal="true"
+ #else
+          command="cmd_quitApplication"
+@@ -400,14 +400,14 @@
+ 
+ #ifdef NIGHTLY_BUILD
+     <key id="key_windowRecordingCmd"
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+     key="4" modifiers="control,shift"
+ #else
+     key="$" modifiers="control"
+ #endif
+     command="windowRecordingCmd"/>
+ #endif
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+     <key id="key_minimizeWindow"
+          command="cmd_minimizeWindow"
+          data-l10n-id="window-minimize-shortcut"
+diff --git a/browser/base/content/pageinfo/pageInfo.xhtml b/browser/base/content/pageinfo/pageInfo.xhtml
+index 4297eb5eeb..d22bccbc8a 100644
+--- a/browser/base/content/pageinfo/pageInfo.xhtml
++++ b/browser/base/content/pageinfo/pageInfo.xhtml
+@@ -11,7 +11,7 @@
+   data-l10n-id="page-info-window"
+   data-l10n-attrs="style"
+   windowtype="Browser:page-info"
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+   hidetitlebarseparator="true"
+ #endif
+   align="stretch"
+@@ -52,7 +52,7 @@
+   <keyset id="pageInfoKeySet">
+     <key data-l10n-id="close-dialog" data-l10n-attrs="key" modifiers="accel" command="cmd_close"/>
+     <key keycode="VK_ESCAPE" command="cmd_close"/>
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+     <key key="." modifiers="meta"  command="cmd_close"/>
+ #else
+     <key keycode="VK_F1" command="cmd_help"/>
+diff --git a/browser/base/content/swipe-navigation.inc.xhtml b/browser/base/content/swipe-navigation.inc.xhtml
+index 47fc20251d..e03c43bcac 100644
+--- a/browser/base/content/swipe-navigation.inc.xhtml
++++ b/browser/base/content/swipe-navigation.inc.xhtml
+@@ -9,7 +9,7 @@
+ # Note that the real navigation icon is cloned and injected into the browserStack
+ # <stack> element in each tab when needed, so the SVG here is being hidden.
+   <hbox hidden="true">
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+   <svg id="swipe-nav-icon" class="swipe-nav-icon"
+        width="25" height="49" viewBox="0 0 25 49" fill="none"
+        xmlns="http://www.w3.org/2000/svg">
+diff --git a/browser/base/jar.mn b/browser/base/jar.mn
+index 769a943bea..be55ffbd59 100644
+--- a/browser/base/jar.mn
++++ b/browser/base/jar.mn
+@@ -89,7 +89,7 @@ browser.jar:
+         content/browser/navigator-toolbox.js                (content/navigator-toolbox.js)
+         content/browser/nsContextMenu.sys.mjs               (content/nsContextMenu.sys.mjs)
+         content/browser/contentTheme.js                     (content/contentTheme.js)
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+ *       content/browser/hiddenWindowMac.xhtml         (content/hiddenWindowMac.xhtml)
+         content/browser/nonbrowser-mac.js             (content/nonbrowser-mac.js)
+ #endif
+diff --git a/browser/components/BrowserComponents.manifest b/browser/components/BrowserComponents.manifest
+index 4c2820d7a8..23dddbac65 100644
+--- a/browser/components/BrowserComponents.manifest
++++ b/browser/components/BrowserComponents.manifest
+@@ -27,7 +27,7 @@ category browser-before-ui-startup moz-src:///browser/modules/ObserverForwarder.
+ #ifdef XP_WIN
+ category browser-before-ui-startup moz-src:///browser/components/shell/StartupOSIntegration.sys.mjs StartupOSIntegration.applyCustomIconOnStartup
+ #endif
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+ category browser-before-ui-startup moz-src:///browser/modules/ASWebAuthSessionService.sys.mjs ASWebAuthSessionService.init
+ category browser-idle-startup moz-src:///browser/modules/ASWebAuthSessionService.sys.mjs ASWebAuthSessionService.removeLeftoverEphemeralContainers
+ category browser-quit-application-granted moz-src:///browser/modules/ASWebAuthSessionService.sys.mjs ASWebAuthSessionService.uninit
+diff --git a/browser/components/customizableui/content/customizeMode.inc.xhtml b/browser/components/customizableui/content/customizeMode.inc.xhtml
+index dc1c64e206..4bbadc107a 100644
+--- a/browser/components/customizableui/content/customizeMode.inc.xhtml
++++ b/browser/components/customizableui/content/customizeMode.inc.xhtml
+@@ -49,7 +49,7 @@
+               role="menuitemradio"
+               data-l10n-id="customize-mode-uidensity-menu-normal"
+               tabindex="0"/>
+-#ifndef XP_MACOSX
++#ifndef MOZ_WIDGET_COCOA
+     <menuitem id="customization-uidensity-menuitem-touch"
+               class="menuitem-iconic customization-uidensity-menuitem"
+               role="menuitemradio"
+@@ -79,7 +79,7 @@
+         hidden="true"/>
+ 
+ <spacer id="customization-footer-spacer"/>
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+     <html:moz-button
+       id="customization-touchbar-button"
+       hidden="true"
+diff --git a/browser/components/downloads/content/contentAreaDownloadsView.xhtml b/browser/components/downloads/content/contentAreaDownloadsView.xhtml
+index f930f32ca9..bbb59da6ae 100644
+--- a/browser/components/downloads/content/contentAreaDownloadsView.xhtml
++++ b/browser/components/downloads/content/contentAreaDownloadsView.xhtml
+@@ -43,7 +43,7 @@
+   <script src="chrome://global/content/editMenuOverlay.js"/>
+ 
+ #include ../../../../toolkit/content/editMenuKeys.inc.xhtml
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+   <keyset id="editMenuKeysExtra">
+     <key id="key_delete2" keycode="VK_BACK" command="cmd_delete"/>
+   </keyset>
+diff --git a/browser/components/places/content/historySidebar.xhtml b/browser/components/places/content/historySidebar.xhtml
+index 50b17ef785..4a9dc8e37b 100644
+--- a/browser/components/places/content/historySidebar.xhtml
++++ b/browser/components/places/content/historySidebar.xhtml
+@@ -47,7 +47,7 @@
+ #include placesCommands.inc.xhtml
+ 
+ #include ../../../../toolkit/content/editMenuKeys.inc.xhtml
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+   <keyset id="editMenuKeysExtra">
+     <key id="key_delete2" keycode="VK_BACK" command="cmd_delete"/>
+   </keyset>
+diff --git a/browser/components/places/content/places.xhtml b/browser/components/places/content/places.xhtml
+index c74fd241a3..0234e9c7fa 100644
+--- a/browser/components/places/content/places.xhtml
++++ b/browser/components/places/content/places.xhtml
+@@ -15,7 +15,7 @@
+         xmlns:html="http://www.w3.org/1999/xhtml"
+         width="800" height="500"
+         screenX="10" screenY="10"
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+         hidetitlebarseparator="true"
+         macnativefullscreen="false"
+ #endif
+@@ -67,7 +67,7 @@
+ 
+   <script src="chrome://browser/content/places/places.js"/>
+   <script src="chrome://global/content/editMenuOverlay.js"/>
+-#ifndef XP_MACOSX
++#ifndef MOZ_WIDGET_COCOA
+   <!-- On Mac, this is included via macWindow.inc.xhtml -> global-scripts.js -> browser.js -> defineLazyScriptGetter -->
+   <script src="chrome://browser/content/places/editBookmark.js"/>
+   <!-- On Mac, thes are included via macWindow.inc.xhtml -> global-scripts.js -->
+@@ -75,7 +75,7 @@
+   <script src="chrome://browser/content/utilityOverlay.js"/>
+ #endif
+ 
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+ #include ../../../base/content/macWindow.inc.xhtml
+ #else
+ #include placesCommands.inc.xhtml
+@@ -115,7 +115,7 @@
+          modifiers="accel"/>
+ 
+     <!-- Back/Forward Keys Support -->
+-#ifndef XP_MACOSX
++#ifndef MOZ_WIDGET_COCOA
+     <key id="placesKey_goBackKb"
+          keycode="VK_LEFT"
+          command="OrganizerCommand:Back"
+@@ -147,7 +147,7 @@
+   </keyset>
+ 
+ #include ../../../../toolkit/content/editMenuKeys.inc.xhtml
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+   <keyset id="editMenuKeysExtra">
+     <key id="key_delete2" keycode="VK_BACK" command="cmd_delete"/>
+   </keyset>
+@@ -185,7 +185,7 @@
+                       command="placesCmd_new:separator"
+                       data-l10n-id="places-add-separator"/>
+ 
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+             <menuseparator id="orgDeleteSeparator"/>
+ 
+             <menuitem id="orgDelete"
+diff --git a/browser/components/preferences/dialogs/siteDataRemoveSelected.xhtml b/browser/components/preferences/dialogs/siteDataRemoveSelected.xhtml
+index 5745dfc74b..bc395bcc96 100644
+--- a/browser/components/preferences/dialogs/siteDataRemoveSelected.xhtml
++++ b/browser/components/preferences/dialogs/siteDataRemoveSelected.xhtml
+@@ -33,7 +33,7 @@
+       <!-- Only show this label on OS X because of no dialog title -->
+       <label id="removing-label"
+              data-l10n-id="site-data-removing-header"
+-#ifndef XP_MACOSX
++#ifndef MOZ_WIDGET_COCOA
+              hidden="true"
+ #endif
+       />
+diff --git a/browser/components/shell/content/setDesktopBackground.xhtml b/browser/components/shell/content/setDesktopBackground.xhtml
+index 26f1135138..ec9a159a0b 100644
+--- a/browser/components/shell/content/setDesktopBackground.xhtml
++++ b/browser/components/shell/content/setDesktopBackground.xhtml
+@@ -23,14 +23,14 @@
+ </linkset>
+ 
+ <dialog id="SetDesktopBackgroundDialog"
+-#ifndef XP_MACOSX
++#ifndef MOZ_WIDGET_COCOA
+         buttons="accept,cancel"
+ #else
+         buttons="accept"
+ #endif
+         buttonidaccept="set-desktop-background-accept">
+ 
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+ #include ../../../base/content/macWindow.inc.xhtml
+ #else
+     <script src="chrome://browser/content/utilityOverlay.js"/>
+@@ -39,7 +39,7 @@
+     <script src="chrome://browser/content/setDesktopBackground.js"/>
+     <script src="chrome://global/content/contentAreaUtils.js"/>
+ 
+-#ifndef XP_MACOSX
++#ifndef MOZ_WIDGET_COCOA
+     <hbox align="center">
+       <label data-l10n-id="set-background-position"/>
+       <menulist id="menuPosition" native="true">
+@@ -69,7 +69,7 @@
+       <image id="monitor-base"/>
+     </vbox>
+ 
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+     <separator/>
+ 
+     <hbox pack="end">
+diff --git a/build/rust/mozbuild/generate_buildconfig.py b/build/rust/mozbuild/generate_buildconfig.py
+index 5f276c415f..4bafe233ca 100644
+--- a/build/rust/mozbuild/generate_buildconfig.py
++++ b/build/rust/mozbuild/generate_buildconfig.py
+@@ -131,6 +131,7 @@ def generate(output):
+     output.write(generate_string("MOZ_APP_NAME"))
+     output.write(generate_string("MOZ_APP_VENDOR"))
+     output.write(generate_string("MOZ_APP_VERSION"))
++    output.write(generate_string("MOZ_WIDGET_TOOLKIT"))
+ 
+     # Write out some useful booleans from the buildconfig.
+     output.write(generate_bool("MOZ_FOLD_LIBS"))
+diff --git a/dom/events/EventStateManager.cpp b/dom/events/EventStateManager.cpp
+index 7e615de4d4..f912b205c6 100644
+--- a/dom/events/EventStateManager.cpp
++++ b/dom/events/EventStateManager.cpp
+@@ -128,7 +128,7 @@
+ #include "nsTreeBodyFrame.h"
+ #include "nsUnicharUtils.h"
+ 
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+ #  import <ApplicationServices/ApplicationServices.h>
+ #endif
+ 
+@@ -2529,7 +2529,7 @@ void EventStateManager::FireContextClick() {
+     return;
+   }
+ 
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+   // Hack to ensure that we don't show a context menu when the user
+   // let go of the mouse after a long cpu-hogging operation prevented
+   // us from handling any OS events. See bug 117589.
+@@ -3961,7 +3961,7 @@ void EventStateManager::DecideGestureEvent(WidgetGestureNotifyEvent* aEvent,
+   aEvent->mPanDirection = panDirection;
+ }
+ 
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+ static nsINode* GetCrossDocParentNode(nsINode* aChild) {
+   MOZ_ASSERT(aChild, "The child is null!");
+   MOZ_ASSERT(XRE_IsParentProcess());
+@@ -4302,7 +4302,7 @@ nsresult EventStateManager::PostHandleEvent(nsPresContext* aPresContext,
+             EnsureDocument(mPresContext);
+             if (mDocument) {
+               nsCOMPtr<nsPIDOMWindowOuter> outerWindow = mDocument->GetWindow();
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+               if (!activeContent || !activeContent->IsXULElement())
+ #endif
+                 fm->ClearFocus(outerWindow);
+@@ -4808,7 +4808,7 @@ nsresult EventStateManager::PostHandleEvent(nsPresContext* aPresContext,
+           "Should've already been handled in PreHandleEvent()");
+       break;
+ 
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+     case eMouseActivate:
+       if (mCurrentTarget) {
+         nsCOMPtr<nsIContent> targetContent =
+diff --git a/dom/xul/MenuBarListener.cpp b/dom/xul/MenuBarListener.cpp
+index 099f5411a7..00d22d4829 100644
+--- a/dom/xul/MenuBarListener.cpp
++++ b/dom/xul/MenuBarListener.cpp
+@@ -203,7 +203,7 @@ nsresult MenuBarListener::KeyPress(Event* aKeyEvent) {
+     mAccessKeyDownCanceled = true;
+   }
+ 
+-#ifndef XP_MACOSX
++#ifndef MOZ_WIDGET_COCOA
+   // Need to handle F10 specially on Non-Mac platform.
+   if (nativeKeyEvent->mMessage == eKeyPress && keyCode == NS_VK_F10) {
+     if ((keyEvent->GetModifiersForMenuAccessKey() & ~MODIFIER_CONTROL) == 0) {
+@@ -236,7 +236,7 @@ nsresult MenuBarListener::KeyPress(Event* aKeyEvent) {
+ 
+     return NS_OK;
+   }
+-#endif  // !XP_MACOSX
++#endif  // !MOZ_WIDGET_COCOA
+ 
+   RefPtr menuForKey = GetMenuForKeyEvent(*keyEvent);
+   if (!menuForKey) {
+@@ -330,7 +330,7 @@ nsresult MenuBarListener::KeyDown(Event* aKeyEvent) {
+   uint16_t eventPhase = keyEvent->EventPhase();
+   bool capturing = (eventPhase == dom::Event_Binding::CAPTURING_PHASE);
+ 
+-#ifndef XP_MACOSX
++#ifndef MOZ_WIDGET_COCOA
+   if (capturing && !mAccessKeyDown && theChar == NS_VK_F10 &&
+       (keyEvent->GetModifiersForMenuAccessKey() & ~MODIFIER_CONTROL) == 0) {
+     ReserveKeyIfNeeded(aKeyEvent);
+diff --git a/intl/l10n/rust/fluent-ffi/Cargo.toml b/intl/l10n/rust/fluent-ffi/Cargo.toml
+index 3a1dd4f3cf..3013a9cb02 100644
+--- a/intl/l10n/rust/fluent-ffi/Cargo.toml
++++ b/intl/l10n/rust/fluent-ffi/Cargo.toml
+@@ -10,6 +10,7 @@ fluent = { version = "0.17.0", features = ["fluent-pseudo"] }
+ fluent-syntax = "0.12.0"
+ fluent-pseudo = "0.3.1"
+ intl-memoizer = "0.5.1"
++mozbuild = "0.1"
+ unic-langid = "0.9"
+ nsstring = { path = "../../../../xpcom/rust/nsstring" }
+ cstr = "0.2"
+diff --git a/intl/l10n/rust/fluent-ffi/src/bundle.rs b/intl/l10n/rust/fluent-ffi/src/bundle.rs
+index 55bf092717..3dd622445b 100644
+--- a/intl/l10n/rust/fluent-ffi/src/bundle.rs
++++ b/intl/l10n/rust/fluent-ffi/src/bundle.rs
+@@ -83,7 +83,11 @@ pub fn adapt_bundle_for_gecko(bundle: &mut FluentBundleRc, pseudo_strategy: Opti
+ 
+     bundle
+         .add_function("PLATFORM", |_args, _named_args| {
+-            if cfg!(target_os = "linux") {
++            // The GTK toolkit on macOS takes the Linux strings (shortcuts,
++            // menus), as AppConstants.platform does.
++            if cfg!(target_os = "linux")
++                || (cfg!(target_os = "macos") && mozbuild::config::MOZ_WIDGET_TOOLKIT == "gtk")
++            {
+                 "linux".into()
+             } else if cfg!(target_os = "windows") {
+                 "windows".into()
+diff --git a/layout/generic/nsFrameSelection.cpp b/layout/generic/nsFrameSelection.cpp
+index 309c2f4bbd..a8c5e857d1 100644
+--- a/layout/generic/nsFrameSelection.cpp
++++ b/layout/generic/nsFrameSelection.cpp
+@@ -144,7 +144,7 @@ static nsresult SelectCellElement(nsIContent* aCellElement,
+ // Therefore, we should run nsHTMLCopyEncoder part in all desktop platforms if
+ // it's a debug build. Thus, we can check the result on Linux machines in
+ // tryserver.
+-#if defined(XP_MACOSX) || (defined(DEBUG) && !defined(ANDROID))
++#if defined(MOZ_WIDGET_COCOA) || (defined(DEBUG) && !defined(ANDROID))
+ #  define RUN_MAYBE_UPDATE_SELECTION_CACHE_REPAINT_SELECTION
+ #endif
+ 
+@@ -2643,7 +2643,7 @@ nsresult nsFrameSelection::TableSelection::HandleMouseUpOrDown(
+     // Any other mouseup actions require that Ctrl or Cmd key is pressed
+     //  else stop table selection mode
+     bool doMouseUpAction = false;
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+     doMouseUpAction = aMouseEvent->IsMeta();
+ #else
+     doMouseUpAction = aMouseEvent->IsControl();
+@@ -3345,7 +3345,7 @@ static nsresult MaybeUpdateSelectionCacheOnRepaintSelection(Selection* aSel) {
+   if (aDoc && aSel && !aSel->IsCollapsed()) {
+     return nsCopySupport::EncodeDocumentWithContextAndPutToClipboard(
+         aSel, aDoc, nsIClipboard::kSelectionCache, false,
+-#  ifdef XP_MACOSX
++#  ifdef MOZ_WIDGET_COCOA
+         // Update the selection cache on macOS
+         nsCopySupport::UpdateClipboard::Yes
+ #  else
+diff --git a/layout/xul/nsMenuPopupFrame.cpp b/layout/xul/nsMenuPopupFrame.cpp
+index 48257a264e..41696cd6fe 100644
+--- a/layout/xul/nsMenuPopupFrame.cpp
++++ b/layout/xul/nsMenuPopupFrame.cpp
+@@ -1596,7 +1596,7 @@ auto nsMenuPopupFrame::GetRects(const nsSize& aPrefSize) const -> Rects {
+     } else {
+       result.mUsedRect.MoveBy(margin.left, margin.top);
+     }
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+     // On macOS, tooltips follow standard flip rule but other popups like
+     // context menus flip horizontally, not vertically.
+     if (mPopupType == PopupType::Tooltip) {
+@@ -1612,7 +1612,7 @@ auto nsMenuPopupFrame::GetRects(const nsSize& aPrefSize) const -> Rects {
+     if (mIsContextMenu) {
+       hFlip = FlipStyle::Outside;
+     }
+-#endif  // #ifdef XP_MACOSX
++#endif  // #ifdef MOZ_WIDGET_COCOA
+   }
+ 
+   const int32_t a2d = pc->AppUnitsPerDevPixel();
+diff --git a/layout/xul/nsSliderFrame.cpp b/layout/xul/nsSliderFrame.cpp
+index 2babc9ecec..30ca80aaf9 100644
+--- a/layout/xul/nsSliderFrame.cpp
++++ b/layout/xul/nsSliderFrame.cpp
+@@ -1094,7 +1094,7 @@ bool nsSliderFrame::ShouldScrollToClickForEvent(WidgetGUIEvent* aEvent) {
+ 
+   WidgetMouseEvent* mouseEvent = aEvent->AsMouseEvent();
+   if (mouseEvent->mButton == MouseButton::ePrimary) {
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+     bool invertPref = mouseEvent->IsAlt();
+ #else
+     bool invertPref = mouseEvent->IsShift();
+diff --git a/layout/xul/nsXULPopupManager.cpp b/layout/xul/nsXULPopupManager.cpp
+index 6987dec546..cfd3333842 100644
+--- a/layout/xul/nsXULPopupManager.cpp
++++ b/layout/xul/nsXULPopupManager.cpp
+@@ -743,7 +743,7 @@ void nsXULPopupManager::ShowMenu(nsIContent* aMenu, bool aSelectFirstItem) {
+ 
+   nsAutoString position;
+ 
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+   if (aMenu->IsXULElement(nsGkAtoms::menulist)) {
+     position.AssignLiteral("selection");
+   } else
+@@ -855,7 +855,7 @@ void nsXULPopupManager::ShowPopup(Element* aPopup, nsIContent* aAnchorContent,
+     return;
+   }
+ 
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+   if (aAnchorContent) {
+     if (ShowPopupAtAnchorAsNativeMenu(aAnchorContent, aPopup, aPosition,
+                                       aAttributesOverride, aTriggerEvent)) {
+@@ -887,7 +887,7 @@ bool nsXULPopupManager::ShowPopupAtAnchorAsNativeMenu(
+     nsIContent* aAnchorContent, Element* aPopup, const nsAString& aPosition,
+     bool aAttributesOverride, Event* aTriggerEvent) {
+   if (!ShouldUseNativeAnchoredMenus()) {
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+     // When native menus are disabled, add the nonnative attribute so that
+     // CSS can be conditionally applied where necessary.
+     aPopup->SetBoolAttr(nsGkAtoms::nonnative, true);
+@@ -2106,7 +2106,7 @@ bool nsXULPopupManager::MayShowPopup(nsMenuPopupFrame* aPopup) {
+     return false;
+   }
+ 
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+   if (rootWin) {
+     auto globalWin = nsGlobalWindowOuter::Cast(rootWin.get());
+     if (globalWin->IsInModalState()) {
+@@ -2562,7 +2562,7 @@ bool nsXULPopupManager::HandleKeyboardNavigationInPopup(
+       auto wrap =
+ #ifdef XP_WIN
+           aFrame->IsMenuList() ? Wrap::No : Wrap::Yes;
+-#elif defined XP_MACOSX
++#elif defined MOZ_WIDGET_COCOA
+           Wrap::No;
+ #else
+           Wrap::Yes;
+@@ -2615,7 +2615,7 @@ bool nsXULPopupManager::HandleKeyboardEventWithKeyCode(
+   switch (keyCode) {
+     case KeyboardEvent_Binding::DOM_VK_UP:
+     case KeyboardEvent_Binding::DOM_VK_DOWN:
+-#ifndef XP_MACOSX
++#ifndef MOZ_WIDGET_COCOA
+       // roll up the popup when alt+up/down are pressed within a menulist.
+       if (aKeyEvent->AltKey() && aTopVisibleMenuItem &&
+           aTopVisibleMenuItem->Frame()->IsMenuList()) {
+@@ -2654,7 +2654,7 @@ bool nsXULPopupManager::HandleKeyboardEventWithKeyCode(
+       break;
+ 
+     case KeyboardEvent_Binding::DOM_VK_TAB:
+-#ifndef XP_MACOSX
++#ifndef MOZ_WIDGET_COCOA
+     case KeyboardEvent_Binding::DOM_VK_F10:
+ #endif
+       if (aTopVisibleMenuItem &&
+diff --git a/toolkit/components/pictureinpicture/content/player.xhtml b/toolkit/components/pictureinpicture/content/player.xhtml
+index 2cbb075fbe..dde58cf922 100644
+--- a/toolkit/components/pictureinpicture/content/player.xhtml
++++ b/toolkit/components/pictureinpicture/content/player.xhtml
+@@ -30,7 +30,7 @@
+       <xul:key id="closeShortcut" key="W" modifiers="accel"/>
+       <xul:key id="muteShortcut" key="↓" modifiers="accel"/>
+       <xul:key id="unMuteShortcut" key="↑" modifiers="accel"/>
+-#ifndef XP_MACOSX
++#ifndef MOZ_WIDGET_COCOA
+       <xul:key data-l10n-id="picture-in-picture-toggle-shortcut" command="View:PictureInPicture" modifiers="accel,shift"/>
+       <xul:key data-l10n-id="picture-in-picture-toggle-shortcut-alt" command="View:PictureInPicture" modifiers="accel,shift"/>
+ #else
+@@ -44,7 +44,7 @@
+       <xul:browser type="content" primary="true" remote="true" remoteType="web" id="browser" tabindex="-1" messagemanagergroup="pip-player"></xul:browser>
+     </div>
+     <div id="controls" dir="ltr">
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+       <button id="close"
+       class="control-item control-button tooltip-under-controls" data-l10n-attrs="tooltip"
+       mac="true"
+diff --git a/toolkit/content/aboutSupport.xhtml b/toolkit/content/aboutSupport.xhtml
+index b950f88e2b..440565759b 100644
+--- a/toolkit/content/aboutSupport.xhtml
++++ b/toolkit/content/aboutSupport.xhtml
+@@ -142,7 +142,7 @@
+             </td>
+           </tr>
+ 
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+           <tr>
+             <th class="column" data-l10n-id="app-basics-rosetta"/>
+ 
+@@ -755,7 +755,7 @@
+             <td id="a11y-force-disabled">
+             </td>
+           </tr>
+-#if defined(XP_WIN) || defined(XP_MACOSX)
++#if defined(XP_WIN) || defined(MOZ_WIDGET_COCOA)
+           <tr id="a11y-instantiator" hidden="hidden">
+             <th class="column" data-l10n-id="a11y-instantiator"/>
+ 
+diff --git a/toolkit/content/jar.mn b/toolkit/content/jar.mn
+index dad9033334..8e3e405151 100644
+--- a/toolkit/content/jar.mn
++++ b/toolkit/content/jar.mn
+@@ -222,7 +222,7 @@ toolkit.jar:
+    content/global/errors/ssl-errors.mjs                             (errors/ssl-errors.mjs)
+    content/global/errors/net-errors.mjs                             (errors/net-errors.mjs)
+    content/global/errors/net-error-illustrations.mjs                (errors/net-error-illustrations.mjs)
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+    content/global/macWindowMenu.js
+ #endif
+    content/global/gmp-sources/openh264.json    (gmp-sources/openh264.json)
+diff --git a/toolkit/locales/jar.mn b/toolkit/locales/jar.mn
+index 8c6300d8a7..bd8eae938c 100644
+--- a/toolkit/locales/jar.mn
++++ b/toolkit/locales/jar.mn
+@@ -31,9 +31,14 @@
+ #endif
+   locale/@AB_CD@/global/dialog.properties               (%chrome/global/dialog.properties)
+   locale/@AB_CD@/global/wizard.properties               (%chrome/global/wizard.properties)
++#if defined(MOZ_WIDGET_GTK) && defined(XP_DARWIN)
++# The GTK toolkit on Darwin uses Linux key names and shortcuts.
++% locale global-platform @AB_CD@ %locale/@AB_CD@/global-platform/unix/
++#else
+ % locale global-platform @AB_CD@ %locale/@AB_CD@/global-platform/unix/ os=LikeUnix os=Android
+ % locale global-platform @AB_CD@ %locale/@AB_CD@/global-platform/mac/ os=Darwin
+ % locale global-platform @AB_CD@ %locale/@AB_CD@/global-platform/win/ os=WINNT
++#endif
+   locale/@AB_CD@/global-platform/mac/platformKeys.properties  (%chrome/global-platform/mac/platformKeys.properties)
+   locale/@AB_CD@/global-platform/unix/platformKeys.properties (%chrome/global-platform/unix/platformKeys.properties)
+   locale/@AB_CD@/global-platform/win/platformKeys.properties  (%chrome/global-platform/win/platformKeys.properties)
+diff --git a/toolkit/profile/content/createProfileWizard.xhtml b/toolkit/profile/content/createProfileWizard.xhtml
+index 407cefe7b7..8424db0ae4 100644
+--- a/toolkit/profile/content/createProfileWizard.xhtml
++++ b/toolkit/profile/content/createProfileWizard.xhtml
+@@ -32,7 +32,7 @@
+   <script src="chrome://global/content/editMenuOverlay.js" />
+   <script src="chrome://mozapps/content/profile/createProfileWizard.js" />
+ 
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+ #include ../../content/editMenubar.inc.xhtml
+ #endif
+ 
+diff --git a/toolkit/profile/content/profileSelection.xhtml b/toolkit/profile/content/profileSelection.xhtml
+index cb7b5b9ffa..422beb9284 100644
+--- a/toolkit/profile/content/profileSelection.xhtml
++++ b/toolkit/profile/content/profileSelection.xhtml
+@@ -18,7 +18,7 @@
+   prefwidth="min-width"
+   style="min-width: 30em"
+ >
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+ #include ../../content/editMenubar.inc.xhtml
+ #endif
+ 
+@@ -44,7 +44,7 @@
+     </linkset>
+ 
+     <script src="chrome://global/content/customElements.js" />
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+     <script src="chrome://global/content/globalOverlay.js" />
+     <script src="chrome://global/content/editMenuOverlay.js" />
+ #endif
+diff --git a/widget/TextEvents.h b/widget/TextEvents.h
+index 406f3f63ff..4939e1b048 100644
+--- a/widget/TextEvents.h
++++ b/widget/TextEvents.h
+@@ -276,7 +276,7 @@ class WidgetKeyboardEvent final : public WidgetInputEvent {
+     //       Therefore, we need to ignore MODIFIER_ALT flag here only on macOS.
+     return mMessage == eKeyPress && mCharCode &&
+            !(mModifiers & (
+-#ifndef XP_MACOSX
++#ifndef MOZ_WIDGET_COCOA
+                               // So, ignore MODIFIER_ALT only on macOS since
+                               // option key is used as AltGraph key on macOS.
+                               MODIFIER_ALT |
+diff --git a/widget/WidgetEventImpl.cpp b/widget/WidgetEventImpl.cpp
+index 597bd46025..dfea7ffd57 100644
+--- a/widget/WidgetEventImpl.cpp
++++ b/widget/WidgetEventImpl.cpp
+@@ -810,7 +810,7 @@ Modifier WidgetInputEvent::AccelModifier() {
+         sAccelModifier = MODIFIER_CONTROL;
+         break;
+       default:
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+         sAccelModifier = MODIFIER_META;
+ #else
+         sAccelModifier = MODIFIER_CONTROL;
+@@ -1177,7 +1177,7 @@ void WidgetDragEvent::InitDropEffectForTests() {
+ 
+   uint32_t effectAllowed = session->GetEffectAllowedForTests();
+   uint32_t desiredDropEffect = nsIDragService::DRAGDROP_ACTION_NONE;
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+   if (IsAlt()) {
+     desiredDropEffect = IsMeta() ? nsIDragService::DRAGDROP_ACTION_LINK
+                                  : nsIDragService::DRAGDROP_ACTION_COPY;
+@@ -1192,7 +1192,7 @@ void WidgetDragEvent::InitDropEffectForTests() {
+   } else if (IsShift()) {
+     desiredDropEffect = nsIDragService::DRAGDROP_ACTION_MOVE;
+   }
+-#endif  // #ifdef XP_MACOSX #else
++#endif  // #ifdef MOZ_WIDGET_COCOA #else
+   // First, use modifier state for preferring action which is explicitly
+   // specified by the synthesizer.
+   if (!(desiredDropEffect &= effectAllowed)) {
+@@ -2195,7 +2195,7 @@ CodeNameIndex WidgetKeyboardEvent::ComputeCodeNameIndexFromKeyNameIndex(
+     // On macOS, NumLock is not supported.  Therefore, this handles
+     // control key values except "Enter" only on non-macOS platforms.
+     switch (aKeyNameIndex) {
+-#ifndef XP_MACOSX
++#ifndef MOZ_WIDGET_COCOA
+       case KEY_NAME_INDEX_Insert:
+         return CODE_NAME_INDEX_Numpad0;
+       case KEY_NAME_INDEX_End:
+@@ -2219,7 +2219,7 @@ CodeNameIndex WidgetKeyboardEvent::ComputeCodeNameIndexFromKeyNameIndex(
+         return CODE_NAME_INDEX_Numpad9;
+       case KEY_NAME_INDEX_Delete:
+         return CODE_NAME_INDEX_NumpadDecimal;
+-#endif  // #ifndef XP_MACOSX
++#endif  // #ifndef MOZ_WIDGET_COCOA
+       case KEY_NAME_INDEX_Enter:
+         return CODE_NAME_INDEX_NumpadEnter;
+       default:
+@@ -2273,7 +2273,7 @@ CodeNameIndex WidgetKeyboardEvent::ComputeCodeNameIndexFromKeyNameIndex(
+       return CODE_NAME_INDEX_Backspace;
+     case KEY_NAME_INDEX_Enter:
+       return CODE_NAME_INDEX_Enter;
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+     // Although, macOS does not fire native key event of "Fn" key, we support
+     // Fn key event if it's sent by other apps directly.
+     case KEY_NAME_INDEX_Fn:
+@@ -2291,13 +2291,13 @@ CodeNameIndex WidgetKeyboardEvent::ComputeCodeNameIndexFromKeyNameIndex(
+       return CODE_NAME_INDEX_ArrowRight;
+ 
+       // Control Pad section:
+-#ifndef XP_MACOSX
++#ifndef MOZ_WIDGET_COCOA
+     case KEY_NAME_INDEX_Insert:
+       return CODE_NAME_INDEX_Insert;
+ #else
+     case KEY_NAME_INDEX_Help:
+       return CODE_NAME_INDEX_Help;
+-#endif  // #ifndef XP_MACOSX #else
++#endif  // #ifndef MOZ_WIDGET_COCOA #else
+     case KEY_NAME_INDEX_Delete:
+       return CODE_NAME_INDEX_Delete;
+     case KEY_NAME_INDEX_Home:
+@@ -2350,7 +2350,7 @@ CodeNameIndex WidgetKeyboardEvent::ComputeCodeNameIndexFromKeyNameIndex(
+       return CODE_NAME_INDEX_F19;
+     case KEY_NAME_INDEX_F20:
+       return CODE_NAME_INDEX_F20;
+-#ifndef XP_MACOSX
++#ifndef MOZ_WIDGET_COCOA
+     case KEY_NAME_INDEX_F21:
+       return CODE_NAME_INDEX_F21;
+     case KEY_NAME_INDEX_F22:
+@@ -2365,16 +2365,16 @@ CodeNameIndex WidgetKeyboardEvent::ComputeCodeNameIndexFromKeyNameIndex(
+       return CODE_NAME_INDEX_PrintScreen;
+     case KEY_NAME_INDEX_ScrollLock:
+       return CODE_NAME_INDEX_ScrollLock;
+-#endif  // #ifndef XP_MACOSX
++#endif  // #ifndef MOZ_WIDGET_COCOA
+ 
+       // NumLock key:
+-#ifndef XP_MACOSX
++#ifndef MOZ_WIDGET_COCOA
+     case KEY_NAME_INDEX_NumLock:
+       return CODE_NAME_INDEX_NumLock;
+ #else
+     case KEY_NAME_INDEX_Clear:
+       return CODE_NAME_INDEX_NumLock;
+-#endif  // #ifndef XP_MACOSX #else
++#endif  // #ifndef MOZ_WIDGET_COCOA #else
+ 
+     // Media keys:
+     case KEY_NAME_INDEX_AudioVolumeDown:
+@@ -2383,7 +2383,7 @@ CodeNameIndex WidgetKeyboardEvent::ComputeCodeNameIndexFromKeyNameIndex(
+       return CODE_NAME_INDEX_VolumeMute;
+     case KEY_NAME_INDEX_AudioVolumeUp:
+       return CODE_NAME_INDEX_VolumeUp;
+-#ifndef XP_MACOSX
++#ifndef MOZ_WIDGET_COCOA
+     case KEY_NAME_INDEX_BrowserBack:
+       return CODE_NAME_INDEX_BrowserBack;
+     case KEY_NAME_INDEX_BrowserFavorites:
+@@ -2406,7 +2406,7 @@ CodeNameIndex WidgetKeyboardEvent::ComputeCodeNameIndexFromKeyNameIndex(
+       return CODE_NAME_INDEX_MediaTrackPrevious;
+     case KEY_NAME_INDEX_LaunchApplication1:
+       return CODE_NAME_INDEX_LaunchApp1;
+-#endif  // #ifndef XP_MACOSX
++#endif  // #ifndef MOZ_WIDGET_COCOA
+ 
+       // Only Windows and GTK supports the following multimedia keys.
+ #if defined(XP_WIN) || defined(MOZ_WIDGET_GTK)
+@@ -2425,10 +2425,10 @@ CodeNameIndex WidgetKeyboardEvent::ComputeCodeNameIndexFromKeyNameIndex(
+ #endif  // #if defined(MOZ_WIDGET_GTK) || defined(ANDROID)
+ 
+       // Only Windows does not support Help key (and macOS handled above).
+-#if !defined(XP_WIN) && !defined(XP_MACOSX)
++#if !defined(XP_WIN) && !defined(MOZ_WIDGET_COCOA)
+     case KEY_NAME_INDEX_Help:
+       return CODE_NAME_INDEX_Help;
+-#endif  // #if !defined(XP_WIN) && !defined(XP_MACOSX)
++#endif  // #if !defined(XP_WIN) && !defined(MOZ_WIDGET_COCOA)
+ 
+       // IME specific keys:
+ #ifdef XP_WIN
+@@ -2481,12 +2481,12 @@ CodeNameIndex WidgetKeyboardEvent::ComputeCodeNameIndexFromKeyNameIndex(
+       return CODE_NAME_INDEX_Lang1;
+ #endif  // #ifdef ANDROID
+ 
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+     case KEY_NAME_INDEX_Eisu:
+       return CODE_NAME_INDEX_Lang2;
+     case KEY_NAME_INDEX_KanjiMode:
+       return CODE_NAME_INDEX_Lang1;
+-#endif  // #ifdef XP_MACOSX
++#endif  // #ifdef MOZ_WIDGET_COCOA
+ 
+     default:
+       return CODE_NAME_INDEX_UNKNOWN;

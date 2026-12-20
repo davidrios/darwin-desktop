@@ -1,0 +1,194 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: David Rios <david.rios.gomes@gmail.com>
+Date: Tue, 24 Nov 2026 15:46:33 -0300
+Subject: [PATCH] AppKit services: WebAuthn platform authenticator is
+ Cocoa-only on Darwin
+
+MacOSWebAuthnService presents the system passkey UI anchored to the
+browser's NSWindow (BrowsingContextIdToNSWindow, [NSApp
+windowWithWindowNumber:]); with the GTK toolkit there is no NSWindow and no
+NSApplication. It is built for TARGET_OS == OSX and toolkit == cocoa, and
+the dom/webauthn guards that choose it or describe its capabilities
+(WebAuthnService, PublicKeyCredential) follow the toolkit, so the GTK
+toolkit on Darwin uses authenticator-rs (security keys over USB HID), as on
+Linux.
+
+MicrosoftEntraSSOUtils used nsCocoaUtils (widget/cocoa) only to copy
+NSStrings; it now uses MacStringHelpers (xpcom/base, built by OS) for that,
+for every toolkit.
+
+nsLocalHandlerAppMac (Launch Services) is Cocoa's PlatformLocalHandlerApp_t;
+with the GTK toolkit the generic nsLocalHandlerApp is used, as on Linux.
+---
+ dom/webauthn/PublicKeyCredential.cpp            | 12 ++++++------
+ dom/webauthn/WebAuthnService.cpp                |  6 +++---
+ dom/webauthn/WebAuthnService.h                  |  4 ++--
+ dom/webauthn/moz.build                          |  4 +++-
+ netwerk/protocol/http/MicrosoftEntraSSOUtils.mm |  6 +++---
+ uriloader/exthandler/nsLocalHandlerApp.h        |  2 +-
+ 6 files changed, 18 insertions(+), 16 deletions(-)
+
+diff --git a/dom/webauthn/PublicKeyCredential.cpp b/dom/webauthn/PublicKeyCredential.cpp
+index a5c4ebb517..f1f59ba762 100644
+--- a/dom/webauthn/PublicKeyCredential.cpp
++++ b/dom/webauthn/PublicKeyCredential.cpp
+@@ -176,7 +176,7 @@ already_AddRefed<Promise> PublicKeyCredential::GetClientCapabilities(
+ 
+   entry = capabilities.Entries().AppendElement();
+   entry->mKey = u"extension:credentialProtectionPolicy"_ns;
+-#if defined(XP_MACOSX) || defined(MOZ_WIDGET_ANDROID)
++#if defined(MOZ_WIDGET_COCOA) || defined(MOZ_WIDGET_ANDROID)
+   entry->mValue = false;
+ #else
+   entry->mValue = true;
+@@ -184,7 +184,7 @@ already_AddRefed<Promise> PublicKeyCredential::GetClientCapabilities(
+ 
+   entry = capabilities.Entries().AppendElement();
+   entry->mKey = u"extension:enforceCredentialProtectionPolicy"_ns;
+-#if defined(XP_MACOSX) || defined(MOZ_WIDGET_ANDROID)
++#if defined(MOZ_WIDGET_COCOA) || defined(MOZ_WIDGET_ANDROID)
+   entry->mValue = false;
+ #else
+   entry->mValue = true;
+@@ -201,7 +201,7 @@ already_AddRefed<Promise> PublicKeyCredential::GetClientCapabilities(
+ 
+   entry = capabilities.Entries().AppendElement();
+   entry->mKey = u"extension:largeBlob"_ns;
+-#if defined(XP_MACOSX) || defined(XP_WIN) || defined(MOZ_WIDGET_ANDROID)
++#if defined(MOZ_WIDGET_COCOA) || defined(XP_WIN) || defined(MOZ_WIDGET_ANDROID)
+   entry->mValue = true;
+ #else
+   entry->mValue = false;
+@@ -217,7 +217,7 @@ already_AddRefed<Promise> PublicKeyCredential::GetClientCapabilities(
+ 
+   entry = capabilities.Entries().AppendElement();
+   entry->mKey = u"hybridTransport"_ns;
+-#if defined(XP_MACOSX) || defined(XP_WIN) || defined(MOZ_WIDGET_ANDROID)
++#if defined(MOZ_WIDGET_COCOA) || defined(XP_WIN) || defined(MOZ_WIDGET_ANDROID)
+   entry->mValue = true;
+ #else
+   entry->mValue = false;
+@@ -225,7 +225,7 @@ already_AddRefed<Promise> PublicKeyCredential::GetClientCapabilities(
+ 
+   entry = capabilities.Entries().AppendElement();
+   entry->mKey = u"passkeyPlatformAuthenticator"_ns;
+-#if defined(XP_MACOSX) || defined(XP_WIN) || defined(MOZ_WIDGET_ANDROID)
++#if defined(MOZ_WIDGET_COCOA) || defined(XP_WIN) || defined(MOZ_WIDGET_ANDROID)
+   entry->mValue = true;
+ #else
+   entry->mValue = false;
+@@ -249,7 +249,7 @@ already_AddRefed<Promise> PublicKeyCredential::GetClientCapabilities(
+ 
+   entry = capabilities.Entries().AppendElement();
+   entry->mKey = u"userVerifyingPlatformAuthenticator"_ns;
+-#if defined(XP_MACOSX) || defined(XP_WIN) || defined(MOZ_WIDGET_ANDROID)
++#if defined(MOZ_WIDGET_COCOA) || defined(XP_WIN) || defined(MOZ_WIDGET_ANDROID)
+   entry->mValue = true;
+ #else
+   entry->mValue = false;
+diff --git a/dom/webauthn/WebAuthnService.cpp b/dom/webauthn/WebAuthnService.cpp
+index 814ca20ac1..a54fc805d9 100644
+--- a/dom/webauthn/WebAuthnService.cpp
++++ b/dom/webauthn/WebAuthnService.cpp
+@@ -19,7 +19,7 @@ already_AddRefed<nsIWebAuthnService> NewWebAuthnService() {
+   return webauthnService.forget();
+ }
+ 
+-#if defined(XP_MACOSX)
++#if defined(MOZ_WIDGET_COCOA)
+ namespace {
+ 
+ // True when the request wants the PRF extension and is likely to be
+@@ -123,7 +123,7 @@ WebAuthnService::MakeCredential(uint64_t aTransactionId,
+                             .transactionId = aTransactionId,
+                             .parentRegisterPromise = Some(aPromise)});
+ 
+-#if defined(XP_MACOSX)
++#if defined(MOZ_WIDGET_COCOA)
+   if (__builtin_available(macos 26.4, *)) {
+     // This branch is intentionally empty; using `!__builtin_available(...)`
+     // results in a compiler warning.
+@@ -273,7 +273,7 @@ WebAuthnService::GetAssertion(uint64_t aTransactionId,
+   mActiveTransaction = Some(TransactionState{.service = DefaultService(),
+                                              .transactionId = aTransactionId});
+ 
+-#if defined(XP_MACOSX)
++#if defined(MOZ_WIDGET_COCOA)
+   if (__builtin_available(macos 14.5, *)) {
+     // This branch is intentionally empty; using `!__builtin_available(...)`
+     // results in a compiler warning.
+diff --git a/dom/webauthn/WebAuthnService.h b/dom/webauthn/WebAuthnService.h
+index 7f79a43da4..34f2fb099f 100644
+--- a/dom/webauthn/WebAuthnService.h
++++ b/dom/webauthn/WebAuthnService.h
+@@ -15,7 +15,7 @@
+ #  include "AndroidWebAuthnService.h"
+ #endif
+ 
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+ #  include "MacOSWebAuthnService.h"
+ #endif
+ 
+@@ -42,7 +42,7 @@ class WebAuthnService final : public nsIWebAuthnService {
+     }
+ #elif defined(MOZ_WIDGET_ANDROID)
+     mPlatformService = new AndroidWebAuthnService();
+-#elif defined(XP_MACOSX)
++#elif defined(MOZ_WIDGET_COCOA)
+     if (__builtin_available(macos 13.3, *)) {
+       mPlatformService = NewMacOSWebAuthnServiceIfAvailable();
+     }
+diff --git a/dom/webauthn/moz.build b/dom/webauthn/moz.build
+index feeb9ec6da..202d9b0cf0 100644
+--- a/dom/webauthn/moz.build
++++ b/dom/webauthn/moz.build
+@@ -79,7 +79,9 @@ if CONFIG["MOZ_WIDGET_TOOLKIT"] == "android":
+         "AndroidWebAuthnService.h",
+     ]
+ 
+-if CONFIG["TARGET_OS"] == "OSX":
++# The platform authenticator presents its UI on the browser's NSWindow: Cocoa
++# only (the GTK toolkit on Darwin uses authenticator-rs, as on Linux).
++if CONFIG["TARGET_OS"] == "OSX" and CONFIG["MOZ_WIDGET_TOOLKIT"] == "cocoa":
+     UNIFIED_SOURCES += [
+         "MacOSWebAuthnService.mm",
+     ]
+diff --git a/netwerk/protocol/http/MicrosoftEntraSSOUtils.mm b/netwerk/protocol/http/MicrosoftEntraSSOUtils.mm
+index 52963a7156..8d515c62d4 100644
+--- a/netwerk/protocol/http/MicrosoftEntraSSOUtils.mm
++++ b/netwerk/protocol/http/MicrosoftEntraSSOUtils.mm
+@@ -11,7 +11,7 @@
+ #include "MicrosoftEntraSSOUtils.h"
+ #include "mozilla/Logging.h"
+ #include "mozilla/glean/NetwerkMetrics.h"
+-#include "nsCocoaUtils.h"
++#include "mozilla/MacStringHelpers.h"
+ #include "nsHashKeys.h"
+ #include "nsHttp.h"
+ #include "nsHttpChannel.h"
+@@ -210,9 +210,9 @@ - (void)authorizationController:(ASAuthorizationController*)controller
+            didCompleteWithError:(NSError*)error {
+   nsAutoString errorDescription;
+   nsAutoString errorDomain;
+-  nsCocoaUtils::GetStringForNSString(error.localizedDescription,
++  mozilla::CopyNSStringToXPCOMString(error.localizedDescription,
+                                      errorDescription);
+-  nsCocoaUtils::GetStringForNSString(error.domain, errorDomain);
++  mozilla::CopyNSStringToXPCOMString(error.domain, errorDomain);
+   MOZ_LOG(gMacOSWebAuthnServiceLog, mozilla::LogLevel::Debug,
+           ("SSORequestDelegate::didCompleteWithError: domain "
+            "'%s' code %ld (%s)",
+diff --git a/uriloader/exthandler/nsLocalHandlerApp.h b/uriloader/exthandler/nsLocalHandlerApp.h
+index 0f21ec79f3..f9748af141 100644
+--- a/uriloader/exthandler/nsLocalHandlerApp.h
++++ b/uriloader/exthandler/nsLocalHandlerApp.h
+@@ -50,7 +50,7 @@ class nsLocalHandlerApp : public nsILocalHandlerApp {
+ 
+ // any platforms that need a platform-specific class instead of just
+ // using nsLocalHandlerApp need to add an include and a typedef here.
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+ #  ifndef NSLOCALHANDLERAPPMAC_H_
+ #    include "mac/nsLocalHandlerAppMac.h"
+ typedef nsLocalHandlerAppMac PlatformLocalHandlerApp_t;

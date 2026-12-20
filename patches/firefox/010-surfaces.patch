@@ -1,0 +1,698 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: David Rios <david.rios.gomes@gmail.com>
+Date: Tue, 24 Nov 2026 15:43:50 -0300
+Subject: [PATCH] Surfaces: Cocoa graphics surfaces follow the toolkit on
+ Darwin
+
+MacIOSurface and everything built on it (MacIOSurfaceImage, the IOSurface
+texture hosts and clients, NativeLayerCA and SurfacePoolCA, the CGL GL
+provider, WebGPU's IOSurface shared textures, the Metal device manager) is
+built for toolkit == cocoa/uikit, but used under XP_MACOSX/XP_DARWIN in
+code built everywhere. With the GTK toolkit that code pulled in headers
+and symbols that aren't built.
+
+The guards around those uses (found by scanning for XP_MACOSX/XP_DARWIN
+blocks naming these classes, plus #elif branches found by the compiler) now follow the toolkit: MOZ_WIDGET_COCOA for
+XP_MACOSX, `XP_DARWIN && !MOZ_WIDGET_GTK` for XP_DARWIN (which also covers
+UIKit). Files: gfx/layers (ImageContainer, TextureClient, TextureHost,
+TextureHostOGL), gfx/gl (GLBlitHelper, SharedSurface),
+gfx/webrender_bindings (RenderThread, WebRenderAPI), gfx/vr, dom/webgpu,
+dom/media (MediaData, ImagePixelFormat, webcodecs VideoDecoder),
+dom/canvas.
+
+Software WebRender presents through wl_shm (widget/gtk); zero-copy
+IOSurface buffers are M4's job, through a Wayland protocol rather than
+CoreAnimation.
+
+wgpu_bindings declares wgpu_server_get_external_io_surface_id for
+target_os = "macos"; without Cocoa it is defined as an unreachable stub
+(WebGPU is off). The VR sessions' IOSurface SubmitFrame overloads follow the
+toolkit too, and OpenVR casts the integer IOSurface handle type that
+moz_external_vr.h still picks by XP_MACOSX.
+---
+ dom/canvas/CanvasRenderingContext2D.cpp |  2 +-
+ dom/media/ImagePixelFormat.cpp          |  4 ++--
+ dom/media/MediaData.cpp                 |  4 ++--
+ dom/media/webcodecs/VideoDecoder.cpp    |  6 +++---
+ dom/webgpu/ExternalTexture.cpp          |  4 ++--
+ dom/webgpu/SharedTexture.cpp            |  4 ++--
+ dom/webgpu/ipc/WebGPUParent.cpp         | 12 ++++++++++--
+ gfx/gl/GLBlitHelper.cpp                 |  8 ++++----
+ gfx/gl/GLBlitHelper.h                   |  6 +++---
+ gfx/gl/SharedSurface.cpp                |  2 +-
+ gfx/layers/ImageContainer.cpp           |  4 ++--
+ gfx/layers/ImageContainer.h             | 10 +++++-----
+ gfx/layers/client/TextureClient.cpp     |  6 +++---
+ gfx/layers/composite/TextureHost.cpp    |  2 +-
+ gfx/layers/opengl/TextureHostOGL.cpp    |  4 ++--
+ gfx/vr/VRManager.cpp                    |  8 ++++----
+ gfx/vr/service/OSVRSession.cpp          |  2 +-
+ gfx/vr/service/OSVRSession.h            |  2 +-
+ gfx/vr/service/OpenVRSession.cpp        |  9 +++++----
+ gfx/vr/service/OpenVRSession.h          |  2 +-
+ gfx/vr/service/PuppetSession.cpp        |  4 ++--
+ gfx/vr/service/PuppetSession.h          |  2 +-
+ gfx/vr/service/VRSession.cpp            |  2 +-
+ gfx/vr/service/VRSession.h              |  2 +-
+ gfx/webrender_bindings/RenderThread.cpp |  6 +++---
+ gfx/webrender_bindings/WebRenderAPI.cpp |  4 ++--
+ gfx/webrender_bindings/WebRenderAPI.h   |  2 +-
+ 27 files changed, 66 insertions(+), 57 deletions(-)
+
+diff --git a/dom/canvas/CanvasRenderingContext2D.cpp b/dom/canvas/CanvasRenderingContext2D.cpp
+index dc47ff05e4..ca05180dcc 100644
+--- a/dom/canvas/CanvasRenderingContext2D.cpp
++++ b/dom/canvas/CanvasRenderingContext2D.cpp
+@@ -5999,7 +5999,7 @@ bool ValidSurfaceDescriptorForRemoteCanvas2d(
+   switch (sdrd.videoType()) {
+     case layers::RemoteDecoderVideoType::Buffer:
+       break;
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+     case layers::RemoteDecoderVideoType::MacIOSurface: {
+       break;
+     }
+diff --git a/dom/media/ImagePixelFormat.cpp b/dom/media/ImagePixelFormat.cpp
+index d584fa1349..dee1c852fe 100644
+--- a/dom/media/ImagePixelFormat.cpp
++++ b/dom/media/ImagePixelFormat.cpp
+@@ -8,7 +8,7 @@
+ #include "mozilla/Assertions.h"
+ #include "mozilla/gfx/Types.h"
+ 
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+ #  include "MacIOSurfaceImage.h"
+ #endif
+ #ifdef MOZ_WAYLAND
+@@ -150,7 +150,7 @@ Maybe<ImagePixelFormat> ImageToPixelFormat(Image* aImage) {
+       return surface ? SurfaceFormatToPixelFormat(surface->GetFormat())
+                      : Nothing();
+     }
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+     case ImageFormat::MAC_IOSURFACE: {
+       MacIOSurface* surface = aImage->AsMacIOSurfaceImage()->GetSurface();
+       return surface ? SurfaceFormatToPixelFormat(surface->GetFormat())
+diff --git a/dom/media/MediaData.cpp b/dom/media/MediaData.cpp
+index 286c43d144..b91c6f82aa 100644
+--- a/dom/media/MediaData.cpp
++++ b/dom/media/MediaData.cpp
+@@ -26,7 +26,7 @@
+ #  include "mozilla/gfx/DeviceManagerDx.h"
+ #  include "mozilla/layers/D3D11ShareHandleImage.h"
+ #  include "mozilla/layers/D3D11YCbCrImage.h"
+-#elif XP_MACOSX
++#elif defined(MOZ_WIDGET_COCOA)
+ #  include "MacIOSurfaceImage.h"
+ #  include "mozilla/gfx/gfxVars.h"
+ #endif
+@@ -386,7 +386,7 @@ Result<already_AddRefed<VideoData>, MediaResult> VideoData::CreateAndCopyData(
+ 
+   // Currently our decoder only knows how to output to ImageFormat::PLANAR_YCBCR
+   // format.
+-#if XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+   if (aAllocator && aAllocator->GetWebRenderCompositorType() !=
+                         layers::WebRenderCompositor::SOFTWARE) {
+     RefPtr<layers::MacIOSurfaceImage> ioImage =
+diff --git a/dom/media/webcodecs/VideoDecoder.cpp b/dom/media/webcodecs/VideoDecoder.cpp
+index 62d210192e..97c94d008a 100644
+--- a/dom/media/webcodecs/VideoDecoder.cpp
++++ b/dom/media/webcodecs/VideoDecoder.cpp
+@@ -27,7 +27,7 @@
+ #include "mozilla/dom/WebCodecsUtils.h"
+ #include "nsPrintfCString.h"
+ 
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+ #  include "MacIOSurfaceImage.h"
+ #endif
+ #ifdef MOZ_WAYLAND
+@@ -355,7 +355,7 @@ static VideoColorSpaceInternal GuessColorSpace(
+   return colorSpace;
+ }
+ 
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+ static VideoColorSpaceInternal GuessColorSpace(const MacIOSurface* aSurface) {
+   if (!aSurface) {
+     return {};
+@@ -442,7 +442,7 @@ static VideoColorSpaceInternal GuessColorSpace(layers::Image* aImage) {
+       }
+       return colorSpace;
+     }
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+     // TODO: Make sure VideoFrame can interpret its internal data in different
+     // formats.
+     if (layers::MacIOSurfaceImage* image = aImage->AsMacIOSurfaceImage()) {
+diff --git a/dom/webgpu/ExternalTexture.cpp b/dom/webgpu/ExternalTexture.cpp
+index 573dcb2bf7..ef039ccf26 100644
+--- a/dom/webgpu/ExternalTexture.cpp
++++ b/dom/webgpu/ExternalTexture.cpp
+@@ -29,7 +29,7 @@
+ #  include "mozilla/layers/GpuProcessD3D11TextureMap.h"
+ #  include "mozilla/layers/TextureD3D11.h"
+ #endif
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+ #  include "mozilla/gfx/MacIOSurface.h"
+ #  include "mozilla/layers/MacIOSurfaceTextureHostOGL.h"
+ #endif
+@@ -831,7 +831,7 @@ ExternalTextureSourceHost::CreateFromMacIOSurfaceTextureHost(
+     WebGPUParent* aParent, RawId aDeviceId,
+     const ExternalTextureSourceDescriptor& aDesc,
+     const layers::MacIOSurfaceTextureHostOGL* aTextureHost) {
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+   const RefPtr<MacIOSurface> ioSurface = aTextureHost->mSurface;
+   if (!ioSurface) {
+     gfxCriticalErrorOnce() << "Failed to lookup MacIOSurface";
+diff --git a/dom/webgpu/SharedTexture.cpp b/dom/webgpu/SharedTexture.cpp
+index b3dd05dbbd..d65ef28db4 100644
+--- a/dom/webgpu/SharedTexture.cpp
++++ b/dom/webgpu/SharedTexture.cpp
+@@ -16,7 +16,7 @@
+ #  include "mozilla/webgpu/SharedTextureDMABuf.h"
+ #endif
+ 
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+ #  include "mozilla/webgpu/SharedTextureMacIOSurface.h"
+ #endif
+ 
+@@ -37,7 +37,7 @@ UniquePtr<SharedTexture> SharedTexture::Create(
+ #elif defined(XP_LINUX) && !defined(MOZ_WIDGET_ANDROID)
+   texture = SharedTextureDMABuf::Create(aParent, aDeviceId, aWidth, aHeight,
+                                         aFormat, aUsage);
+-#elif defined(XP_MACOSX)
++#elif defined(MOZ_WIDGET_COCOA)
+   texture = SharedTextureMacIOSurface::Create(aParent, aDeviceId, aWidth,
+                                               aHeight, aFormat, aUsage);
+ #endif
+diff --git a/dom/webgpu/ipc/WebGPUParent.cpp b/dom/webgpu/ipc/WebGPUParent.cpp
+index 746f5842f3..f1bd7c01b6 100644
+--- a/dom/webgpu/ipc/WebGPUParent.cpp
++++ b/dom/webgpu/ipc/WebGPUParent.cpp
+@@ -30,7 +30,7 @@
+ #  include "mozilla/webgpu/SharedTextureDMABuf.h"
+ #endif
+ 
+-#if defined(XP_MACOSX)
++#if defined(MOZ_WIDGET_COCOA)
+ #  include "mozilla/webgpu/SharedTextureMacIOSurface.h"
+ #endif
+ 
+@@ -169,7 +169,7 @@ extern ffi::WGPUDMABufInfo wgpu_server_get_dma_buf_info(
+ }
+ #endif
+ 
+-#if defined(XP_MACOSX)
++#if defined(MOZ_WIDGET_COCOA)
+ extern uint32_t wgpu_server_get_external_io_surface_id(
+     WGPUWebGPUParentPtr aParent, WGPUTextureId aId) {
+   auto* parent = static_cast<WebGPUParent*>(aParent);
+@@ -187,6 +187,14 @@ extern uint32_t wgpu_server_get_external_io_surface_id(
+   }
+   return textureIOSurface->GetIOSurfaceId();
+ }
++#elif defined(XP_MACOSX)
++// wgpu_bindings declares this for target_os = "macos"; with the GTK toolkit
++// there are no IOSurface shared textures (WebGPU is off for now).
++extern uint32_t wgpu_server_get_external_io_surface_id(
++    WGPUWebGPUParentPtr aParent, WGPUTextureId aId) {
++  MOZ_ASSERT_UNREACHABLE("no IOSurface shared textures without Cocoa");
++  return 0;
++}
+ #endif
+ 
+ extern void wgpu_server_remove_shared_texture(WGPUWebGPUParentPtr aParent,
+diff --git a/gfx/gl/GLBlitHelper.cpp b/gfx/gl/GLBlitHelper.cpp
+index d738d4b86e..d5624a5191 100644
+--- a/gfx/gl/GLBlitHelper.cpp
++++ b/gfx/gl/GLBlitHelper.cpp
+@@ -35,7 +35,7 @@
+ #  include "mozilla/layers/AndroidImageReader.h"
+ #endif
+ 
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+ #  include "GLContextCGL.h"
+ #  include "MacIOSurfaceImage.h"
+ #endif
+@@ -923,7 +923,7 @@ std::unique_ptr<const DrawBlitProg> GLBlitHelper::CreateDrawBlitProg(
+ 
+ // -----------------------------------------------------------------------------
+ 
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+ static RefPtr<MacIOSurface> LookupSurface(
+     const layers::SurfaceDescriptorMacIOSurface& sd) {
+   MacIOSurface::AllowAlpha allowAlpha = sd.isOpaque()
+@@ -963,7 +963,7 @@ bool GLBlitHelper::BlitSdToFramebuffer(const layers::SurfaceDescriptor& asd,
+       return BlitDescriptor(sd, destRect, destOrigin, fbSize, convertAlpha);
+     }
+ #endif
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+     case layers::SurfaceDescriptor::TSurfaceDescriptorMacIOSurface: {
+       const auto& sd = asd.get_SurfaceDescriptorMacIOSurface();
+       if (sd.fencesHolderId().isSome()) {
+@@ -1423,7 +1423,7 @@ bool GLBlitHelper::BlitPlanarYCbCr(const PlanarYCbCrData& yuvData,
+ 
+ // -------------------------------------
+ 
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+ static std::string IntAsAscii(const int x) {
+   std::string str;
+   str.reserve(6);
+diff --git a/gfx/gl/GLBlitHelper.h b/gfx/gl/GLBlitHelper.h
+index bf80daf5d2..48314c7d8e 100644
+--- a/gfx/gl/GLBlitHelper.h
++++ b/gfx/gl/GLBlitHelper.h
+@@ -37,7 +37,7 @@ struct ID3D11Device;
+ struct ID3D11Texture2D;
+ #endif
+ 
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+ class MacIOSurface;
+ #endif
+ 
+@@ -73,7 +73,7 @@ class AndroidImageReader;
+ class SurfaceTextureDescriptor;
+ #endif
+ 
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+ class MacIOSurfaceImage;
+ #endif
+ 
+@@ -318,7 +318,7 @@ class GLBlitHelper final {
+       gfx::SurfaceFormat aDestFormat = gfx::SurfaceFormat::UNKNOWN);
+ 
+  private:
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+   bool BlitImage(MacIOSurface* const iosurf, const gfx::IntRect& destRect,
+                  OriginPos destOrigin,
+                  const gfx::IntSize& fbSize = gfx::IntSize(),
+diff --git a/gfx/gl/SharedSurface.cpp b/gfx/gl/SharedSurface.cpp
+index 37ea564beb..0630bce193 100644
+--- a/gfx/gl/SharedSurface.cpp
++++ b/gfx/gl/SharedSurface.cpp
+@@ -109,7 +109,7 @@ UniquePtr<SurfaceFactory> SurfaceFactory::Create(
+       break;
+ 
+     case layers::TextureType::MacIOSurface:
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+       return std::make_unique<SurfaceFactory_IOSurface>(gl);
+ #else
+       break;
+diff --git a/gfx/layers/ImageContainer.cpp b/gfx/layers/ImageContainer.cpp
+index 0217f7bbf3..ef8e68c54f 100644
+--- a/gfx/layers/ImageContainer.cpp
++++ b/gfx/layers/ImageContainer.cpp
+@@ -34,7 +34,7 @@
+ #include "nsISupportsUtils.h"  // for NS_IF_ADDREF
+ #include "nsProxyRelease.h"
+ 
+-#ifdef XP_DARWIN
++#if defined(XP_DARWIN) && !defined(MOZ_WIDGET_GTK)
+ #  include "MacIOSurfaceImage.h"
+ #endif
+ 
+@@ -657,7 +657,7 @@ ImageContainer::GetD3D11YCbCrRecycleAllocator(
+ }
+ #endif
+ 
+-#ifdef XP_DARWIN
++#if defined(XP_DARWIN) && !defined(MOZ_WIDGET_GTK)
+ already_AddRefed<MacIOSurfaceRecycleAllocator>
+ ImageContainer::GetMacIOSurfaceRecycleAllocator() {
+   RecursiveMutexAutoLock lock(mRecursiveMutex);
+diff --git a/gfx/layers/ImageContainer.h b/gfx/layers/ImageContainer.h
+index 925be1b631..460acec4b2 100644
+--- a/gfx/layers/ImageContainer.h
++++ b/gfx/layers/ImageContainer.h
+@@ -66,7 +66,7 @@ class MemoryOrShmem;
+ class D3D11RecycleAllocator;
+ class D3D11YCbCrRecycleAllocator;
+ #endif
+-#ifdef XP_DARWIN
++#if defined(XP_DARWIN) && !defined(MOZ_WIDGET_GTK)
+ class MacIOSurfaceRecycleAllocator;
+ #endif
+ class SurfaceDescriptorBuffer;
+@@ -86,7 +86,7 @@ class SharedRGBImage;
+ class SurfaceTextureImage;
+ class AndroidImageReaderImage;
+ #endif
+-#ifdef XP_DARWIN
++#if defined(XP_DARWIN) && !defined(MOZ_WIDGET_GTK)
+ class MacIOSurfaceImage;
+ #endif
+ #ifdef MOZ_WIDGET_GTK
+@@ -184,7 +184,7 @@ class Image {
+     return nullptr;
+   }
+ #endif
+-#ifdef XP_DARWIN
++#if defined(XP_DARWIN) && !defined(MOZ_WIDGET_GTK)
+   virtual MacIOSurfaceImage* AsMacIOSurfaceImage() { return nullptr; }
+ #endif
+   virtual PlanarYCbCrImage* AsPlanarYCbCrImage() { return nullptr; }
+@@ -616,7 +616,7 @@ class ImageContainer final : public SupportsThreadSafeWeakPtr<ImageContainer> {
+       KnowsCompositor* aKnowsCompositor);
+ #endif
+ 
+-#ifdef XP_DARWIN
++#if defined(XP_DARWIN) && !defined(MOZ_WIDGET_GTK)
+   already_AddRefed<MacIOSurfaceRecycleAllocator>
+   GetMacIOSurfaceRecycleAllocator();
+ #endif
+@@ -707,7 +707,7 @@ class ImageContainer final : public SupportsThreadSafeWeakPtr<ImageContainer> {
+   RefPtr<D3D11YCbCrRecycleAllocator> mD3D11YCbCrRecycleAllocator
+       MOZ_GUARDED_BY(mRecursiveMutex);
+ #endif
+-#ifdef XP_DARWIN
++#if defined(XP_DARWIN) && !defined(MOZ_WIDGET_GTK)
+   RefPtr<MacIOSurfaceRecycleAllocator> mMacIOSurfaceRecycleAllocator
+       MOZ_GUARDED_BY(mRecursiveMutex);
+ #endif
+diff --git a/gfx/layers/client/TextureClient.cpp b/gfx/layers/client/TextureClient.cpp
+index 16009a267b..0a567d7546 100644
+--- a/gfx/layers/client/TextureClient.cpp
++++ b/gfx/layers/client/TextureClient.cpp
+@@ -55,7 +55,7 @@
+ #  include "mozilla/widget/nsWaylandDisplay.h"
+ #endif
+ 
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+ #  include "mozilla/layers/MacIOSurfaceTextureClientOGL.h"
+ #endif
+ 
+@@ -251,7 +251,7 @@ static TextureType ChooseTextureType(gfx::SurfaceFormat aFormat,
+       BackendTypeForBackendSelector(layersBackend, aSelector);
+   (void)moz2DBackend;
+ 
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+   if (StaticPrefs::gfx_use_iosurface_textures_AtStartup() &&
+       !aKnowsCompositor->UsingSoftwareWebRender()) {
+     return TextureType::MacIOSurface;
+@@ -279,7 +279,7 @@ TextureData* TextureData::Create(TextureType aTextureType,
+       return D3D11TextureData::Create(aSize, aFormat, aAllocFlags);
+ #endif
+ 
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+     case TextureType::MacIOSurface:
+       return MacIOSurfaceTextureData::Create(aSize, aFormat, aBackendType);
+ #endif
+diff --git a/gfx/layers/composite/TextureHost.cpp b/gfx/layers/composite/TextureHost.cpp
+index df3248710e..7954bfe715 100644
+--- a/gfx/layers/composite/TextureHost.cpp
++++ b/gfx/layers/composite/TextureHost.cpp
+@@ -37,7 +37,7 @@
+ #include "nsAString.h"
+ #include "nsPrintfCString.h"  // for nsPrintfCString
+ 
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+ #  include "../opengl/MacIOSurfaceTextureHostOGL.h"
+ #endif
+ 
+diff --git a/gfx/layers/opengl/TextureHostOGL.cpp b/gfx/layers/opengl/TextureHostOGL.cpp
+index 65f3c43d38..ade7d6686c 100644
+--- a/gfx/layers/opengl/TextureHostOGL.cpp
++++ b/gfx/layers/opengl/TextureHostOGL.cpp
+@@ -23,7 +23,7 @@
+ #include "mozilla/webrender/WebRenderAPI.h"
+ #include "nsRegion.h"  // for nsIntRegion
+ 
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+ #  include "mozilla/layers/MacIOSurfaceTextureHostOGL.h"
+ #  include "mozilla/webrender/RenderMacIOSurfaceTextureHost.h"
+ #endif
+@@ -125,7 +125,7 @@ already_AddRefed<TextureHost> CreateTextureHostOGL(
+     }
+ #endif
+ 
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+     case SurfaceDescriptor::TSurfaceDescriptorMacIOSurface: {
+       const SurfaceDescriptorMacIOSurface& desc =
+           aDesc.get_SurfaceDescriptorMacIOSurface();
+diff --git a/gfx/vr/VRManager.cpp b/gfx/vr/VRManager.cpp
+index b39a8768a0..788a0dd465 100644
+--- a/gfx/vr/VRManager.cpp
++++ b/gfx/vr/VRManager.cpp
+@@ -33,7 +33,7 @@
+ #  include "TextureD3D11.h"
+ #  include "gfxWindowsPlatform.h"
+ #  include "mozilla/gfx/DeviceManagerDx.h"
+-#elif defined(XP_MACOSX)
++#elif defined(MOZ_WIDGET_COCOA)
+ #  include <errno.h>
+ 
+ #  include "mozilla/gfx/MacIOSurface.h"
+@@ -1342,7 +1342,7 @@ bool VRManager::SubmitFrame(const layers::SurfaceDescriptor& aTexture,
+   if (mState != VRManagerState::Active) {
+     return false;
+   }
+-#if defined(XP_WIN) || defined(XP_MACOSX) || defined(MOZ_WIDGET_ANDROID)
++#if defined(XP_WIN) || defined(MOZ_WIDGET_COCOA) || defined(MOZ_WIDGET_ANDROID)
+   MOZ_RELEASE_ASSERT(mBrowserState.layerState[0].type ==
+                      VRLayerType::LayerType_Stereo_Immersive);
+   VRLayer_Stereo_Immersive& layer =
+@@ -1360,7 +1360,7 @@ bool VRManager::SubmitFrame(const layers::SurfaceDescriptor& aTexture,
+       layer.textureSize.width = surf.size().width;
+       layer.textureSize.height = surf.size().height;
+     } break;
+-#  elif defined(XP_MACOSX)
++#  elif defined(MOZ_WIDGET_COCOA)
+     case SurfaceDescriptor::TSurfaceDescriptorMacIOSurface: {
+       // MacIOSurface ptr can't be fetched or used at different threads.
+       // Both of fetching and using this MacIOSurface are at the VRService
+@@ -1457,7 +1457,7 @@ void VRManager::SubmitFrameInternal(const layers::SurfaceDescriptor& aTexture,
+     mCurrentSubmitTask = nullptr;
+   }
+ 
+-#if defined(XP_WIN) || defined(XP_MACOSX)
++#if defined(XP_WIN) || defined(MOZ_WIDGET_COCOA)
+ 
+   /**
+    * Trigger the next VSync immediately after we are successfully
+diff --git a/gfx/vr/service/OSVRSession.cpp b/gfx/vr/service/OSVRSession.cpp
+index b7585f43f3..fdcc2bb43f 100644
+--- a/gfx/vr/service/OSVRSession.cpp
++++ b/gfx/vr/service/OSVRSession.cpp
+@@ -494,7 +494,7 @@ bool OSVRSession::SubmitFrame(
+   return false;
+   // TODO Implement
+ }
+-#elif defined(XP_MACOSX)
++#elif defined(MOZ_WIDGET_COCOA)
+ bool OSVRSession::SubmitFrame(
+     const mozilla::gfx::VRLayer_Stereo_Immersive& aLayer,
+     const VRLayerTextureHandle& aTexture) {
+diff --git a/gfx/vr/service/OSVRSession.h b/gfx/vr/service/OSVRSession.h
+index 76ce589627..5c6359058f 100644
+--- a/gfx/vr/service/OSVRSession.h
++++ b/gfx/vr/service/OSVRSession.h
+@@ -40,7 +40,7 @@ class OSVRSession : public VRSession {
+ #if defined(XP_WIN)
+   bool SubmitFrame(const mozilla::gfx::VRLayer_Stereo_Immersive& aLayer,
+                    ID3D11Texture2D* aTexture) override;
+-#elif defined(XP_MACOSX)
++#elif defined(MOZ_WIDGET_COCOA)
+   bool SubmitFrame(const mozilla::gfx::VRLayer_Stereo_Immersive& aLayer,
+                    const VRLayerTextureHandle& aTexture) override;
+ #endif
+diff --git a/gfx/vr/service/OpenVRSession.cpp b/gfx/vr/service/OpenVRSession.cpp
+index 038bacd936..07d786fb8f 100644
+--- a/gfx/vr/service/OpenVRSession.cpp
++++ b/gfx/vr/service/OpenVRSession.cpp
+@@ -17,7 +17,7 @@
+ #  include <d3d11.h>
+ 
+ #  include "mozilla/gfx/DeviceManagerDx.h"
+-#elif defined(XP_MACOSX)
++#elif defined(MOZ_WIDGET_COCOA)
+ #  include "mozilla/gfx/MacIOSurface.h"
+ #endif
+ 
+@@ -1272,7 +1272,7 @@ bool OpenVRSession::SubmitFrame(
+   return SubmitFrame((void*)aTexture, ::vr::ETextureType::TextureType_DirectX,
+                      aLayer.leftEyeRect, aLayer.rightEyeRect);
+ }
+-#elif defined(XP_MACOSX)
++#elif defined(MOZ_WIDGET_COCOA)
+ bool OpenVRSession::SubmitFrame(
+     const mozilla::gfx::VRLayer_Stereo_Immersive& aLayer,
+     const VRLayerTextureHandle& aTexture) {
+@@ -1286,7 +1286,7 @@ bool OpenVRSession::SubmitFrame(const VRLayerTextureHandle& aTextureHandle,
+                                 const VRLayerEyeRect& aLeftEyeRect,
+                                 const VRLayerEyeRect& aRightEyeRect) {
+   ::vr::Texture_t tex;
+-#if defined(XP_MACOSX)
++#if defined(MOZ_WIDGET_COCOA)
+   // We get aTextureHandle from get_SurfaceDescriptorMacIOSurface() at
+   // VRDisplayExternal. scaleFactor and opaque are skipped because they always
+   // are 1.0 and false.
+@@ -1301,7 +1301,8 @@ bool OpenVRSession::SubmitFrame(const VRLayerTextureHandle& aTextureHandle,
+   CFTypeRefPtr<IOSurfaceRef> ioSurface = surf->GetIOSurfaceRef();
+   tex.handle = (void*)ioSurface.get();
+ #else
+-  tex.handle = aTextureHandle;
++  // An integer IOSurface ID on macOS (moz_external_vr.h), a pointer elsewhere.
++  tex.handle = (void*)(uintptr_t)aTextureHandle;
+ #endif
+   tex.eType = aTextureType;
+   tex.eColorSpace = ::vr::EColorSpace::ColorSpace_Auto;
+diff --git a/gfx/vr/service/OpenVRSession.h b/gfx/vr/service/OpenVRSession.h
+index 5698983635..a7e0383139 100644
+--- a/gfx/vr/service/OpenVRSession.h
++++ b/gfx/vr/service/OpenVRSession.h
+@@ -52,7 +52,7 @@ class OpenVRSession : public VRSession {
+ #if defined(XP_WIN)
+   bool SubmitFrame(const mozilla::gfx::VRLayer_Stereo_Immersive& aLayer,
+                    ID3D11Texture2D* aTexture) override;
+-#elif defined(XP_MACOSX)
++#elif defined(MOZ_WIDGET_COCOA)
+   bool SubmitFrame(const mozilla::gfx::VRLayer_Stereo_Immersive& aLayer,
+                    const VRLayerTextureHandle& aTexture) override;
+ #endif
+diff --git a/gfx/vr/service/PuppetSession.cpp b/gfx/vr/service/PuppetSession.cpp
+index d95bb8018e..a9120a6c09 100644
+--- a/gfx/vr/service/PuppetSession.cpp
++++ b/gfx/vr/service/PuppetSession.cpp
+@@ -12,7 +12,7 @@
+ #  include <d3d11.h>
+ 
+ #  include "mozilla/gfx/DeviceManagerDx.h"
+-#elif defined(XP_MACOSX)
++#elif defined(MOZ_WIDGET_COCOA)
+ #  include "mozilla/gfx/MacIOSurface.h"
+ #endif
+ 
+@@ -88,7 +88,7 @@ bool PuppetSession::SubmitFrame(
+     ID3D11Texture2D* aTexture) {
+   return VRPuppetCommandBuffer::Get().SubmitFrame();
+ }
+-#elif defined(XP_MACOSX)
++#elif defined(MOZ_WIDGET_COCOA)
+ bool PuppetSession::SubmitFrame(
+     const mozilla::gfx::VRLayer_Stereo_Immersive& aLayer,
+     const VRLayerTextureHandle& aTexture) {
+diff --git a/gfx/vr/service/PuppetSession.h b/gfx/vr/service/PuppetSession.h
+index c446a0f0a4..35b6f5de19 100644
+--- a/gfx/vr/service/PuppetSession.h
++++ b/gfx/vr/service/PuppetSession.h
+@@ -38,7 +38,7 @@ class PuppetSession : public VRSession {
+ #if defined(XP_WIN)
+   bool SubmitFrame(const mozilla::gfx::VRLayer_Stereo_Immersive& aLayer,
+                    ID3D11Texture2D* aTexture) override;
+-#elif defined(XP_MACOSX)
++#elif defined(MOZ_WIDGET_COCOA)
+   bool SubmitFrame(const mozilla::gfx::VRLayer_Stereo_Immersive& aLayer,
+                    const VRLayerTextureHandle& aTexture) override;
+ #endif
+diff --git a/gfx/vr/service/VRSession.cpp b/gfx/vr/service/VRSession.cpp
+index 0964b5e909..35eb2696f9 100644
+--- a/gfx/vr/service/VRSession.cpp
++++ b/gfx/vr/service/VRSession.cpp
+@@ -143,7 +143,7 @@ bool VRSession::SubmitFrame(
+     return SUCCEEDED(hr) && success;
+   }
+ 
+-#elif defined(XP_MACOSX)
++#elif defined(MOZ_WIDGET_COCOA)
+ 
+   if (aLayer.textureType == VRLayerTextureType::LayerTextureType_MacIOSurface) {
+     return SubmitFrame(aLayer, aLayer.textureHandle);
+diff --git a/gfx/vr/service/VRSession.h b/gfx/vr/service/VRSession.h
+index c49c02d949..f49b302304 100644
+--- a/gfx/vr/service/VRSession.h
++++ b/gfx/vr/service/VRSession.h
+@@ -78,7 +78,7 @@ class VRSession {
+   ID3D11DeviceContext1* mContext;
+   ID3DDeviceContextState* mDeviceContextState;
+ 
+-#elif defined(XP_MACOSX)
++#elif defined(MOZ_WIDGET_COCOA)
+   virtual bool SubmitFrame(const mozilla::gfx::VRLayer_Stereo_Immersive& aLayer,
+                            const VRLayerTextureHandle& aTexture) = 0;
+ #endif
+diff --git a/gfx/webrender_bindings/RenderThread.cpp b/gfx/webrender_bindings/RenderThread.cpp
+index dcceb6488c..facff66081 100644
+--- a/gfx/webrender_bindings/RenderThread.cpp
++++ b/gfx/webrender_bindings/RenderThread.cpp
+@@ -56,7 +56,7 @@
+ #  include "mozilla/WidgetUtilsGtk.h"
+ #endif
+ 
+-#ifdef XP_DARWIN
++#if defined(XP_DARWIN) && !defined(MOZ_WIDGET_GTK)
+ #  include "GLContextEGL.h"
+ #  include "GLLibraryEGL.h"
+ #  include "mozilla/webrender/MetalDeviceManager.h"
+@@ -1681,7 +1681,7 @@ WebRenderProgramCache::~WebRenderProgramCache() {
+ 
+ }  // namespace mozilla::wr
+ 
+-#if defined(XP_WIN) || defined(XP_DARWIN)
++#if defined(XP_WIN) || (defined(XP_DARWIN) && !defined(MOZ_WIDGET_GTK))
+ static already_AddRefed<gl::GLContext> CreateGLContextANGLE(
+     nsACString& aError, RefPtr<layers::SyncObjectHost>* aOutSyncObject) {
+   nsCString failureId;
+@@ -1793,7 +1793,7 @@ static already_AddRefed<gl::GLContext> CreateGLContextEGL() {
+ }
+ #endif
+ 
+-#ifdef XP_DARWIN
++#if defined(XP_DARWIN) && !defined(MOZ_WIDGET_GTK)
+ static already_AddRefed<gl::GLContext> CreateGLContextCGL() {
+   nsCString failureUnused;
+   return gl::GLContextProvider::CreateHeadless(
+diff --git a/gfx/webrender_bindings/WebRenderAPI.cpp b/gfx/webrender_bindings/WebRenderAPI.cpp
+index 77089ef258..15724a7061 100644
+--- a/gfx/webrender_bindings/WebRenderAPI.cpp
++++ b/gfx/webrender_bindings/WebRenderAPI.cpp
+@@ -374,7 +374,7 @@ RefPtr<WebRenderAPI::CreatePromise> WebRenderAPI::Create(
+         // which block on the WebRenderAPI work can proceed immediately.
+         renderThread->BeginShaderWarmupIfNeeded();
+ 
+-#ifdef XP_DARWIN
++#if defined(XP_DARWIN) && !defined(MOZ_WIDGET_GTK)
+         wr::ImageBufferKind ioSurfaceImageKind = wr::ImageBufferKind::Texture2D;
+         if (gl && gl->GetPreferredMacIOSurfaceTextureTarget() ==
+                       LOCAL_GL_TEXTURE_RECTANGLE) {
+@@ -391,7 +391,7 @@ RefPtr<WebRenderAPI::CreatePromise> WebRenderAPI::Create(
+             .mUseLayerCompositor = useLayerCompositor,
+             .mUseTripleBuffering = useTripleBuffering,
+             .mSupportsExternalBufferTextures = supportsExternalBufferTextures,
+-#ifdef XP_DARWIN
++#if defined(XP_DARWIN) && !defined(MOZ_WIDGET_GTK)
+             .mIOSurfaceImageKind = ioSurfaceImageKind,
+ #endif
+         };
+diff --git a/gfx/webrender_bindings/WebRenderAPI.h b/gfx/webrender_bindings/WebRenderAPI.h
+index 072946427b..2d8c86809f 100644
+--- a/gfx/webrender_bindings/WebRenderAPI.h
++++ b/gfx/webrender_bindings/WebRenderAPI.h
+@@ -87,7 +87,7 @@ struct WebRenderCapabilities {
+   bool mUseLayerCompositor = false;
+   bool mUseTripleBuffering = false;
+   bool mSupportsExternalBufferTextures = false;
+-#ifdef XP_DARWIN
++#if defined(XP_DARWIN) && !defined(MOZ_WIDGET_GTK)
+   wr::ImageBufferKind mIOSurfaceImageKind = wr::ImageBufferKind::Texture2D;
+ #endif
+ };

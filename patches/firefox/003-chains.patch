@@ -1,0 +1,222 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: David Rios <david.rios.gomes@gmail.com>
+Date: Tue, 24 Nov 2026 14:50:05 -0300
+Subject: [PATCH] Chains: toolkit before OS in the Darwin/GTK preprocessor
+ chains
+
+With MOZ_WIDGET_GTK on Darwin both XP_DARWIN/XP_MACOSX and MOZ_WIDGET_GTK
+are defined, and in an `#if XP_DARWIN ... #elif MOZ_WIDGET_GTK` chain the Mac
+branch wins. All 19 such chains were read (docs/firefox-notes.md, "Port
+log"); these are the ones that mean the AppKit side:
+
+- widget/NativeKeyTo{DOMKeyName,DOMCodeName}.inc: the GTK keysym and
+  keycode tables were never compiled, so every key was "Unidentified" (silent).
+  Cocoa tables now need MOZ_WIDGET_COCOA.
+- gfx/thebes/gfxPlatform.cpp: gfxPlatformGtk, not gfxPlatformMac (not built).
+- gfx/webrender_bindings/RenderCompositor{,Native,LayerNative}.cpp: software
+  and GL WebRender take the Wayland paths, not NativeLayerCA.
+- gfx/layers/ImageContainer.h, dom/media/ImagePixelFormat.cpp,
+  dom/media/webcodecs/VideoDecoder.cpp: MacIOSurface (built by OS) and
+  DMABuf (built for GTK) both exist, so their declarations and includes
+  are no longer exclusive.
+- layout/base/nsLayoutUtils.cpp: the resist-fingerprinting system font
+  follows the toolkit.
+- StaticPrefList.yaml: the GPU process is off by default, as for Wayland on
+  Linux.
+
+Kept as OS: OSKeyStore (Keychain), GeckoChildProcessHost (Mac launcher),
+DrawTargetWebgl preblend and gfx/2d Factory (fonts stay CoreText, FontType::MAC).
+
+Convention: `XP_DARWIN && !MOZ_WIDGET_GTK` where the branch also serves
+UIKit; MOZ_WIDGET_COCOA where it is macOS only.
+---
+ dom/media/ImagePixelFormat.cpp                         | 3 ++-
+ dom/media/webcodecs/VideoDecoder.cpp                   | 3 ++-
+ gfx/layers/ImageContainer.h                            | 6 ++++--
+ gfx/thebes/gfxPlatform.cpp                             | 6 +++---
+ gfx/webrender_bindings/RenderCompositor.cpp            | 4 ++--
+ gfx/webrender_bindings/RenderCompositorLayerNative.cpp | 2 +-
+ gfx/webrender_bindings/RenderCompositorNative.cpp      | 2 +-
+ layout/base/nsLayoutUtils.cpp                          | 2 +-
+ modules/libpref/init/StaticPrefList.yaml               | 2 +-
+ widget/NativeKeyToDOMCodeName.inc                      | 2 +-
+ widget/NativeKeyToDOMKeyName.inc                       | 2 +-
+ 11 files changed, 19 insertions(+), 15 deletions(-)
+
+diff --git a/dom/media/ImagePixelFormat.cpp b/dom/media/ImagePixelFormat.cpp
+index 96c9af662a..d584fa1349 100644
+--- a/dom/media/ImagePixelFormat.cpp
++++ b/dom/media/ImagePixelFormat.cpp
+@@ -10,7 +10,8 @@
+ 
+ #ifdef XP_MACOSX
+ #  include "MacIOSurfaceImage.h"
+-#elif MOZ_WAYLAND
++#endif
++#ifdef MOZ_WAYLAND
+ #  include "mozilla/layers/DMABUFSurfaceImage.h"
+ #  include "mozilla/widget/DMABufSurface.h"
+ #endif
+diff --git a/dom/media/webcodecs/VideoDecoder.cpp b/dom/media/webcodecs/VideoDecoder.cpp
+index dd25f64e97..62d210192e 100644
+--- a/dom/media/webcodecs/VideoDecoder.cpp
++++ b/dom/media/webcodecs/VideoDecoder.cpp
+@@ -29,7 +29,8 @@
+ 
+ #ifdef XP_MACOSX
+ #  include "MacIOSurfaceImage.h"
+-#elif MOZ_WAYLAND
++#endif
++#ifdef MOZ_WAYLAND
+ #  include "mozilla/layers/DMABUFSurfaceImage.h"
+ #  include "mozilla/widget/DMABufSurface.h"
+ #endif
+diff --git a/gfx/layers/ImageContainer.h b/gfx/layers/ImageContainer.h
+index 3f557a663c..925be1b631 100644
+--- a/gfx/layers/ImageContainer.h
++++ b/gfx/layers/ImageContainer.h
+@@ -85,9 +85,11 @@ class SharedRGBImage;
+ #ifdef MOZ_WIDGET_ANDROID
+ class SurfaceTextureImage;
+ class AndroidImageReaderImage;
+-#elif defined(XP_DARWIN)
++#endif
++#ifdef XP_DARWIN
+ class MacIOSurfaceImage;
+-#elif MOZ_WIDGET_GTK
++#endif
++#ifdef MOZ_WIDGET_GTK
+ class DMABUFSurfaceImage;
+ #endif
+ 
+diff --git a/gfx/thebes/gfxPlatform.cpp b/gfx/thebes/gfxPlatform.cpp
+index 8d83cab8f9..d77892c33a 100644
+--- a/gfx/thebes/gfxPlatform.cpp
++++ b/gfx/thebes/gfxPlatform.cpp
+@@ -74,7 +74,7 @@
+ #if defined(XP_WIN)
+ #  include "gfxWindowsPlatform.h"
+ #  include "mozilla/widget/WinWindowOcclusionTracker.h"
+-#elif defined(XP_DARWIN)
++#elif defined(XP_DARWIN) && !defined(MOZ_WIDGET_GTK)
+ #  include "gfxPlatformMac.h"
+ #  include "gfxQuartzSurface.h"
+ #elif defined(MOZ_WIDGET_GTK)
+@@ -781,7 +781,7 @@ bool gfxPlatform::HasVariationFontSupport() {
+     // as any thread will set it to the same value.
+ #if defined(XP_WIN)
+     sHasVariationFontSupport = gfxWindowsPlatform::CheckVariationFontSupport();
+-#elif defined(XP_DARWIN)
++#elif defined(XP_DARWIN) && !defined(MOZ_WIDGET_GTK)
+     sHasVariationFontSupport = gfxPlatformMac::CheckVariationFontSupport();
+ #elif defined(MOZ_WIDGET_GTK)
+     sHasVariationFontSupport = gfxPlatformGtk::CheckVariationFontSupport();
+@@ -916,7 +916,7 @@ void gfxPlatform::Init() {
+ 
+ #if defined(XP_WIN)
+   gPlatform = new gfxWindowsPlatform;
+-#elif defined(XP_DARWIN)
++#elif defined(XP_DARWIN) && !defined(MOZ_WIDGET_GTK)
+   gPlatform = new gfxPlatformMac;
+ #elif defined(MOZ_WIDGET_GTK)
+   gPlatform = new gfxPlatformGtk;
+diff --git a/gfx/webrender_bindings/RenderCompositor.cpp b/gfx/webrender_bindings/RenderCompositor.cpp
+index af1245480a..17960aeaba 100644
+--- a/gfx/webrender_bindings/RenderCompositor.cpp
++++ b/gfx/webrender_bindings/RenderCompositor.cpp
+@@ -220,7 +220,7 @@ UniquePtr<RenderCompositor> RenderCompositor::Create(
+   }
+ 
+   if (aWidget->GetCompositorOptions().UseSoftwareWebRender()) {
+-#ifdef XP_DARWIN
++#if defined(XP_DARWIN) && !defined(MOZ_WIDGET_GTK)
+     // Mac uses NativeLayerCA
+     if (!gfxPlatform::IsHeadless()) {
+       return RenderCompositorNativeSWGL::Create(aWidget, aError);
+@@ -276,7 +276,7 @@ UniquePtr<RenderCompositor> RenderCompositor::Create(
+ #if defined(MOZ_WIDGET_ANDROID)
+   // RenderCompositorOGL is not used on android
+   return nullptr;
+-#elif defined(XP_DARWIN)
++#elif defined(XP_DARWIN) && !defined(MOZ_WIDGET_GTK)
+   if (gfx::gfxVars::UseWebRenderCompositor() &&
+       aWidget->GetCompositorOptions().AllowNativeCompositor()) {
+     if (StaticPrefs::gfx_webrender_layer_compositor()) {
+diff --git a/gfx/webrender_bindings/RenderCompositorLayerNative.cpp b/gfx/webrender_bindings/RenderCompositorLayerNative.cpp
+index 1fc8c951dc..5a622187c1 100644
+--- a/gfx/webrender_bindings/RenderCompositorLayerNative.cpp
++++ b/gfx/webrender_bindings/RenderCompositorLayerNative.cpp
+@@ -92,7 +92,7 @@ bool RenderCompositorLayerNative::Resume() { return true; }
+ 
+ inline layers::WebRenderCompositor RenderCompositorLayerNative::CompositorType()
+     const {
+-#if defined(XP_DARWIN)
++#if defined(XP_DARWIN) && !defined(MOZ_WIDGET_GTK)
+   return layers::WebRenderCompositor::CORE_ANIMATION;
+ #elif defined(MOZ_WAYLAND)
+   return layers::WebRenderCompositor::WAYLAND;
+diff --git a/gfx/webrender_bindings/RenderCompositorNative.cpp b/gfx/webrender_bindings/RenderCompositorNative.cpp
+index 58c29ee607..3f912cd365 100644
+--- a/gfx/webrender_bindings/RenderCompositorNative.cpp
++++ b/gfx/webrender_bindings/RenderCompositorNative.cpp
+@@ -118,7 +118,7 @@ bool RenderCompositorNative::Resume() { return true; }
+ inline layers::WebRenderCompositor RenderCompositorNative::CompositorType()
+     const {
+   if (gfx::gfxVars::UseWebRenderCompositor()) {
+-#if defined(XP_DARWIN)
++#if defined(XP_DARWIN) && !defined(MOZ_WIDGET_GTK)
+     return layers::WebRenderCompositor::CORE_ANIMATION;
+ #elif defined(MOZ_WAYLAND)
+     return layers::WebRenderCompositor::WAYLAND;
+diff --git a/layout/base/nsLayoutUtils.cpp b/layout/base/nsLayoutUtils.cpp
+index cda2d9cf38..78f84a17c7 100644
+--- a/layout/base/nsLayoutUtils.cpp
++++ b/layout/base/nsLayoutUtils.cpp
+@@ -9851,7 +9851,7 @@ already_AddRefed<nsFontMetrics> nsLayoutUtils::GetMetricsFor(
+ 
+ static void GetSpoofedSystemFontForRFP(LookAndFeel::FontID aFontID,
+                                        gfxFontStyle& aStyle, nsAString& aName) {
+-#if defined(XP_MACOSX) || defined(MOZ_WIDGET_UIKIT)
++#if defined(MOZ_WIDGET_COCOA) || defined(MOZ_WIDGET_UIKIT)
+   aName = u"-apple-system"_ns;
+   // Values taken from a macOS 10.15 system.
+   switch (aFontID) {
+diff --git a/modules/libpref/init/StaticPrefList.yaml b/modules/libpref/init/StaticPrefList.yaml
+index 8a27d6eecb..810eafb8ba 100644
+--- a/modules/libpref/init/StaticPrefList.yaml
++++ b/modules/libpref/init/StaticPrefList.yaml
+@@ -10782,7 +10782,7 @@
+ 
+ - name: layers.gpu-process.enabled
+   type: bool
+-#if defined(XP_WIN) || defined(MOZ_WIDGET_ANDROID) || defined(XP_MACOSX)
++#if defined(XP_WIN) || defined(MOZ_WIDGET_ANDROID) || defined(MOZ_WIDGET_COCOA)
+   value: true
+ #elif defined(MOZ_X11)
+   value: false  # we'd like this to be @IS_NIGHTLY_BUILD@, see Bug 1927058
+diff --git a/widget/NativeKeyToDOMCodeName.inc b/widget/NativeKeyToDOMCodeName.inc
+index 8b132913f5..398d2bcff4 100644
+--- a/widget/NativeKeyToDOMCodeName.inc
++++ b/widget/NativeKeyToDOMCodeName.inc
+@@ -28,7 +28,7 @@
+ #  define CODE_MAP_WIN(aCPPCodeName, aNativeKey)     \
+     NS_NATIVE_KEY_TO_DOM_CODE_NAME_INDEX(aNativeKey, \
+                                          CODE_NAME_INDEX_##aCPPCodeName)
+-#elif defined(XP_MACOSX)
++#elif defined(MOZ_WIDGET_COCOA)
+ #  undef CODE_MAP_MAC
+ // aNativeKey is key code starting with kVK_.
+ #  define CODE_MAP_MAC(aCPPCodeName, aNativeKey)     \
+diff --git a/widget/NativeKeyToDOMKeyName.inc b/widget/NativeKeyToDOMKeyName.inc
+index f8d3d0e9f4..0a979c23e1 100644
+--- a/widget/NativeKeyToDOMKeyName.inc
++++ b/widget/NativeKeyToDOMKeyName.inc
+@@ -63,7 +63,7 @@
+ #  else
+ #    error Any NS_*_TO_DOM_KEY_NAME_INDEX() is not defined.
+ #  endif  // #if defined(NS_NATIVE_KEY_TO_DOM_KEY_NAME_INDEX) ...
+-#elif defined(XP_MACOSX)
++#elif defined(MOZ_WIDGET_COCOA)
+ #  undef KEY_MAP_COCOA
+ #  define KEY_MAP_COCOA(aCPPKeyName, aNativeKey)    \
+     NS_NATIVE_KEY_TO_DOM_KEY_NAME_INDEX(aNativeKey, \

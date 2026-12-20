@@ -1,0 +1,246 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: David Rios <david.rios.gomes@gmail.com>
+Date: Tue, 24 Nov 2026 18:24:32 -0300
+Subject: [PATCH] Bundle: keep the macOS .app layout with the GTK toolkit
+
+Owner's decision (docs/firefox-port.md, "Packaging"): the .app bundle is
+kept, so nixpkgs' Darwin install (stage-package, Firefox.app) keeps working
+and the C++ that finds files by bundle path under XP_MACOSX (BinaryPath,
+GeckoChildProcessHost's plugin-container.app, the GRE dir in
+Contents/Resources, nsXREDirProvider) stays right. The build-side choices
+that were keyed on toolkit == cocoa now follow the OS:
+
+- toolkit/library: libxul is XUL.framework (the stub loads XPCOM_DLL "XUL"
+  on XP_MACOSX; with libxul.dylib it failed with "Couldn't load XPCOM").
+- ipc/app: the plugin-container.app (and EME, GPU, PKCS#11) child bundles.
+- browser/app: Info.plist, InfoPlist.strings and the MacOSBundle; the
+  ChannelPrefs framework and DMG install helper moves stay Cocoa-only (with
+  GTK the update channel is channel-prefs.js, generated for non-Cocoa).
+- toolkit/moz.configure: DIR_MACOS/DIR_RESOURCES packaging defines, the
+  default package format and the BZ2 app name.
+
+Also by OS: dependentlibs.list names the XUL framework binary ("XUL"; it
+named libXUL.dylib, which the case-insensitive filesystem silently matched
+to a stale libxul.dylib), and the dev bundle puts gfxtest (the GTK graphics
+probe, launched from the binary directory) in Contents/MacOS. The packaged
+build (package-manifest.in) ships channel-prefs.js for non-Cocoa toolkits
+and leaves out Cocoa's Frameworks dir (ChannelPrefs), cursors and
+MainMenu.nib.
+---
+ browser/app/macbuild/Contents/MacOS-files.in |  3 +++
+ browser/app/macbuild/Contents/moz.build      |  3 +++
+ browser/app/moz.build                        |  9 +++++++--
+ browser/installer/package-manifest.in        |  9 ++++++---
+ ipc/app/moz.build                            |  4 +++-
+ toolkit/library/build/moz.build              |  2 +-
+ toolkit/library/moz.build                    |  6 ++++--
+ toolkit/moz.configure                        | 13 +++++++++----
+ 8 files changed, 36 insertions(+), 13 deletions(-)
+
+diff --git a/browser/app/macbuild/Contents/MacOS-files.in b/browser/app/macbuild/Contents/MacOS-files.in
+index 2f420f7736..aa6143cc07 100644
+--- a/browser/app/macbuild/Contents/MacOS-files.in
++++ b/browser/app/macbuild/Contents/MacOS-files.in
+@@ -8,6 +8,9 @@
+ #if defined(MOZ_GECKODRIVER)
+ /geckodriver
+ #endif
++#if defined(MOZ_WIDGET_GTK)
++/gfxtest
++#endif
+ /gtest/***
+ /http3server
+ #if defined(MOZ_ASAN) || defined(MOZ_TSAN) || defined(FUZZING)
+diff --git a/browser/app/macbuild/Contents/moz.build b/browser/app/macbuild/Contents/moz.build
+index 902fe5a594..746d2d1869 100644
+--- a/browser/app/macbuild/Contents/moz.build
++++ b/browser/app/macbuild/Contents/moz.build
+@@ -15,6 +15,9 @@ for s in (
+     if CONFIG[s]:
+         defs.append("-D%s=%s" % (s, "1" if CONFIG[s] is True else CONFIG[s]))
+ 
++if CONFIG["MOZ_WIDGET_TOOLKIT"] == "gtk":
++    defs.append("-DMOZ_WIDGET_GTK=1")
++
+ GeneratedFile(
+     "MacOS-files.txt",
+     script="/python/mozbuild/mozbuild/action/preprocessor.py",
+diff --git a/browser/app/moz.build b/browser/app/moz.build
+index e0bcda1e3e..19d1ab4847 100644
+--- a/browser/app/moz.build
++++ b/browser/app/moz.build
+@@ -42,7 +42,10 @@ if CONFIG["MOZ_WIDGET_TOOLKIT"] != "cocoa":
+     )
+     FINAL_TARGET_FILES.defaults.pref += ["!channel-prefs.js"]
+ 
+-if CONFIG["MOZ_WIDGET_TOOLKIT"] == "cocoa":
++# The .app layout is kept with the GTK toolkit on macOS (nixpkgs installs the
++# bundle); the ChannelPrefs framework and the DMG install helper are Cocoa's
++# (with GTK the update channel comes from channel-prefs.js, above).
++if CONFIG["MOZ_WIDGET_TOOLKIT"] == "cocoa" or CONFIG["OS_TARGET"] == "Darwin":
+     mac_app_name = CONFIG["MOZ_APP_DISPLAYNAME"]
+     if CONFIG["MOZ_DEBUG"]:
+         mac_app_name += "Debug"
+@@ -100,7 +103,9 @@ if CONFIG["MOZ_WIDGET_TOOLKIT"] == "cocoa":
+                 "org.mozilla.dmgInstallHelper",
+                 "Library/LaunchServices/org.mozilla.dmgInstallHelper",
+             ),
+-        ],
++        ]
++        if CONFIG["MOZ_WIDGET_TOOLKIT"] == "cocoa"
++        else [],
+         pkginfo="APPLMOZB",
+     )
+ 
+diff --git a/browser/installer/package-manifest.in b/browser/installer/package-manifest.in
+index 04bd23515e..4005b8514c 100644
+--- a/browser/installer/package-manifest.in
++++ b/browser/installer/package-manifest.in
+@@ -38,7 +38,10 @@
+ #ifdef MOZ_UPDATER
+ @APPNAME@/Contents/Library/LaunchServices
+ #endif
++#ifdef MOZ_WIDGET_COCOA
++; ChannelPrefs.framework (the GTK toolkit reads channel-prefs.js)
+ @APPNAME@/Contents/Frameworks
++#endif
+ @APPNAME@/Contents/PkgInfo
+ @RESPATH@/firefox.icns
+ @RESPATH@/document.icns
+@@ -275,7 +278,7 @@
+ @RESPATH@/browser/defaults/settings
+ 
+ # channel-prefs.js has been removed on macOS.
+-#ifndef XP_MACOSX
++#ifndef MOZ_WIDGET_COCOA
+ ; Warning: changing the path to channel-prefs.js can cause bugs (Bug 756325)
+ ; Technically this is an app pref file, but we are keeping it in the original
+ ; gre location for now.
+@@ -315,7 +318,7 @@
+ @RESPATH@/res/table-remove-row-hover.gif
+ @RESPATH@/res/table-remove-row.gif
+ @RESPATH@/res/grabber.gif
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+ @RESPATH@/res/cursors/*
+ #endif
+ @RESPATH@/res/fonts/*
+@@ -326,7 +329,7 @@
+ @RESPATH@/res/locale/layout/xmlparser.properties
+ @RESPATH@/res/locale/dom/dom.properties
+ @RESPATH@/res/locale/necko/necko.properties
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+ @RESPATH@/res/MainMenu.nib/
+ #endif
+ 
+diff --git a/ipc/app/moz.build b/ipc/app/moz.build
+index c72b473fa4..ffb1098504 100644
+--- a/ipc/app/moz.build
++++ b/ipc/app/moz.build
+@@ -91,7 +91,9 @@ if CONFIG["MOZ_DEBUG"]:
+ else:
+     WINCONSOLE = False
+ 
+-if CONFIG["MOZ_WIDGET_TOOLKIT"] == "cocoa":
++# GeckoChildProcessHost launches plugin-container.app/Contents/MacOS/... on
++# macOS (XP_MACOSX), so the bundles follow the OS.
++if CONFIG["MOZ_WIDGET_TOOLKIT"] == "cocoa" or CONFIG["OS_TARGET"] == "Darwin":
+     mac_bundles = [
+         (
+             CONFIG["MOZ_CHILD_PROCESS_NAME"],
+diff --git a/toolkit/library/build/moz.build b/toolkit/library/build/moz.build
+index 72b02071e5..24ef4cf8bf 100644
+--- a/toolkit/library/build/moz.build
++++ b/toolkit/library/build/moz.build
+@@ -13,7 +13,7 @@ USE_LIBS += ["gkrust"]
+ Libxul("xul-real")
+ 
+ if CONFIG["COMPILE_ENVIRONMENT"]:
+-    if CONFIG["MOZ_WIDGET_TOOLKIT"] in ("cocoa", "uikit"):
++    if CONFIG["MOZ_WIDGET_TOOLKIT"] in ("cocoa", "uikit") or CONFIG["OS_TARGET"] == "Darwin":
+         full_libname = SHARED_LIBRARY_NAME
+     else:
+         full_libname = "%s%s%s" % (
+diff --git a/toolkit/library/moz.build b/toolkit/library/moz.build
+index 356fed0cb9..4c91ecd0b3 100644
+--- a/toolkit/library/moz.build
++++ b/toolkit/library/moz.build
+@@ -14,7 +14,9 @@ def Libxul_defines():
+ 
+ @template
+ def Libxul(name, output_category=None):
+-    if CONFIG["MOZ_WIDGET_TOOLKIT"] in ("cocoa", "uikit"):
++    # XUL.framework in the .app bundle on macOS whatever the toolkit: the
++    # stub loader (XPCOM_DLL) and the bundle layout are chosen by OS.
++    if CONFIG["MOZ_WIDGET_TOOLKIT"] in ("cocoa", "uikit") or CONFIG["OS_TARGET"] == "Darwin":
+         # This is going to be a framework named "XUL", not an ordinary library named
+         # "libxul.dylib"
+         GeckoFramework(name, output_category=output_category)
+@@ -406,7 +408,7 @@ if CONFIG["MOZ_WIDGET_TOOLKIT"] == "android":
+ 
+ if CONFIG["COMPILE_ENVIRONMENT"]:
+     SOURCES += ["!buildid.cpp"]
+-    if CONFIG["MOZ_WIDGET_TOOLKIT"] in ("cocoa", "uikit"):
++    if CONFIG["MOZ_WIDGET_TOOLKIT"] in ("cocoa", "uikit") or CONFIG["OS_TARGET"] == "Darwin":
+         libxul_list = "XUL"
+     else:
+         libxul_list = "%sxul_%s" % (
+diff --git a/toolkit/moz.configure b/toolkit/moz.configure
+index 8f652343f4..b99a1a992e 100644
+--- a/toolkit/moz.configure
++++ b/toolkit/moz.configure
+@@ -3789,7 +3789,7 @@ option(
+ def moz_pkg_format(override, target, toolkit, automation, developer_options):
+     if override:
+         return override[0]
+-    if toolkit == "cocoa":
++    if target.os == "OSX":
+         # On macOS DMG packaging is slow to work with.
+         if developer_options and not automation:
+             return "TAR"
+@@ -3854,15 +3854,18 @@ set_config("NO_PKG_FILES", no_pkg_files)
+     bin_suffix(target),
+     toolkit,
+     fold_libs,
++    target,
+ )
+ @imports(_from="mozbuild.packaging", _import="quote_defines")
+-def package_toolkit_defines(dll_prefix, dll_suffix, bin_suffix, toolkit, fold_libs):
++def package_toolkit_defines(
++    dll_prefix, dll_suffix, bin_suffix, toolkit, fold_libs, target
++):
+     defines = [
+         f"-DDLL_PREFIX={dll_prefix}",
+         f"-DDLL_SUFFIX={dll_suffix}",
+         f"-DBIN_SUFFIX={bin_suffix}",
+     ]
+-    if toolkit == "cocoa":
++    if target.os == "OSX":
+         defines += [
+             "-DDIR_MACOS=Contents/MacOS/",
+             "-DDIR_RESOURCES=Contents/Resources/",
+@@ -4151,6 +4154,7 @@ include("../build/moz.configure/update-programs.configure")
+     moz_branding_directory,
+     moz_app_displayname,
+     build_environment.topsrcdir,
++    target,
+ )
+ @imports(_from="os.path", _import="join")
+ @imports("shlex")
+@@ -4162,13 +4166,14 @@ def moz_package_extra_args(
+     branding_dir,
+     app_displayname,
+     topsrcdir,
++    target,
+ ):
+     args = []
+     # For non-shippable builds, we would rather finish the build sooner
+     # than have optimal compression.
+     if pkg_format == "XZ" and profile_use:
+         args.append("--strong-compression")
+-    if pkg_format == "BZ2" and toolkit == "cocoa":
++    if pkg_format == "BZ2" and target.os == "OSX":
+         args += ["--app-name", macbundle_name]
+     if pkg_format == "DMG" and branding_dir:
+         brand = join(topsrcdir, branding_dir)

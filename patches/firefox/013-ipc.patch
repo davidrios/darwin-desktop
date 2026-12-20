@@ -1,0 +1,147 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: David Rios <david.rios.gomes@gmail.com>
+Date: Tue, 24 Nov 2026 15:48:06 -0300
+Subject: [PATCH] IPC: child processes launch the Darwin way with the GTK
+ toolkit
+
+On macOS, child processes are started by MacProcessLauncher (selected by
+XP_MACOSX): the parent registers a Mach bootstrap name, the child looks it
+up and sends its task port. Parts of that path were keyed on
+MOZ_WIDGET_COCOA instead, so with the GTK toolkit:
+
+- the parent never called bootstrap_check_in, and every child failed with
+  "child bootstrap_look_up failed: 0x44e" (BOOTSTRAP_UNKNOWN_SERVICE);
+- child executables weren't resolved from the plugin-container.app (and
+  EME/GPU/PKCS#11) bundles.
+
+GeckoChildProcessHost's MOZ_WIDGET_COCOA guards become XP_MACOSX.
+
+nsBrowserApp also let the firefox binary run as a content process
+(MOZ_BROWSER_CAN_BE_CONTENTPROC) on everything but Cocoa and Android; on
+macOS the child's GRE dir is derived from the plugin-container.app bundle
+path (ContentProcess.cpp walks out four levels), so with "-contentproc" it
+landed in the wrong place and resource://gre modules were missing. It is now
+off for XP_MACOSX.
+
+LinuxProcessLauncher::DoSetup was defined under MOZ_WIDGET_GTK alone, for a
+class that isn't declared on macOS; it is excluded there.
+---
+ browser/app/nsBrowserApp.cpp       |  4 +++-
+ ipc/glue/GeckoChildProcessHost.cpp | 17 +++++++++--------
+ ipc/glue/GeckoChildProcessHost.h   |  4 ++--
+ 3 files changed, 14 insertions(+), 11 deletions(-)
+
+diff --git a/browser/app/nsBrowserApp.cpp b/browser/app/nsBrowserApp.cpp
+index 1fbef26996..3abdf4495b 100644
+--- a/browser/app/nsBrowserApp.cpp
++++ b/browser/app/nsBrowserApp.cpp
+@@ -96,7 +96,9 @@ __attribute__((constructor)) static void SSE2Check() {
+ }
+ #endif
+ 
+-#if !defined(MOZ_WIDGET_COCOA) && !defined(MOZ_WIDGET_ANDROID)
++// On macOS children run from the plugin-container.app bundles (Mach check-in,
++// bundle-relative GRE dir), whatever the toolkit.
++#if !defined(XP_MACOSX) && !defined(MOZ_WIDGET_ANDROID)
+ #  define MOZ_BROWSER_CAN_BE_CONTENTPROC
+ #endif
+ 
+diff --git a/ipc/glue/GeckoChildProcessHost.cpp b/ipc/glue/GeckoChildProcessHost.cpp
+index d3eb836cfd..ae3a83e16f 100644
+--- a/ipc/glue/GeckoChildProcessHost.cpp
++++ b/ipc/glue/GeckoChildProcessHost.cpp
+@@ -19,7 +19,7 @@
+ #  include "mozilla/StaticPrefs_layers.h"
+ #  include "mozilla/StaticPrefs_media.h"
+ #endif
+-#ifdef MOZ_WIDGET_COCOA
++#ifdef XP_MACOSX
+ #  include <bsm/libbsm.h>
+ #  include <servers/bootstrap.h>
+ #  include "mozilla/EnumeratedArray.h"
+@@ -495,7 +495,7 @@ task_t GeckoChildProcessHost::GetChildTask() {
+ }
+ #endif
+ 
+-#ifdef MOZ_WIDGET_COCOA
++#ifdef XP_MACOSX
+ 
+ static mozilla::StaticMutex sCachedExecutablePathMutex;
+ static mozilla::EnumeratedArray<MacOSChildProcessBundleType, const char*,
+@@ -686,7 +686,7 @@ bool ResolveChildProcessPathFromPlistForTesting(
+   return true;
+ }
+ 
+-#endif  // MOZ_WIDGET_COCOA
++#endif  // XP_MACOSX
+ 
+ // static
+ mozilla::BinPathType BaseProcessLauncher::GetPathToBinary(
+@@ -708,7 +708,7 @@ mozilla::BinPathType BaseProcessLauncher::GetPathToBinary(
+     return pathType;
+   }
+ 
+-#ifdef MOZ_WIDGET_COCOA
++#ifdef XP_MACOSX
+   GetPathToBinaryMacOS(exePath, processType, utilitySandbox);
+ #elif defined(XP_WIN)
+   if (ShouldHaveDirectoryService()) {
+@@ -744,7 +744,7 @@ mozilla::BinPathType BaseProcessLauncher::GetPathToBinary(
+   return pathType;
+ }
+ 
+-#ifdef MOZ_WIDGET_COCOA
++#ifdef XP_MACOSX
+ class AutoCFTypeObject {
+  public:
+   explicit AutoCFTypeObject(CFTypeRef object) { mObject = object; }
+@@ -1304,7 +1304,8 @@ void BaseProcessLauncher::MapChildLogging() {
+   }
+ }
+ 
+-#if defined(MOZ_WIDGET_GTK)
++// The GTK toolkit on Darwin launches children with MacProcessLauncher (Mach).
++#if defined(MOZ_WIDGET_GTK) && !defined(XP_MACOSX)
+ Result<Ok, LaunchError> LinuxProcessLauncher::DoSetup() {
+   Result<Ok, LaunchError> aError = PosixProcessLauncher::DoSetup();
+   if (aError.isErr()) {
+@@ -1425,7 +1426,7 @@ Result<Ok, LaunchError> PosixProcessLauncher::DoSetup() {
+   // the end of the command line string, and in a specific order.
+   // See XRE_InitChildProcess in nsEmbedFunction.
+ 
+-#  ifdef MOZ_WIDGET_COCOA
++#  ifdef XP_MACOSX
+   {
+     auto* thisMac = static_cast<MacProcessLauncher*>(this);
+     kern_return_t kr =
+@@ -1438,7 +1439,7 @@ Result<Ok, LaunchError> PosixProcessLauncher::DoSetup() {
+     }
+     mChildArgs.mArgs.push_back(thisMac->mMachConnectionName.c_str());
+   }
+-#  endif  // MOZ_WIDGET_COCOA
++#  endif  // XP_MACOSX
+ 
+   mChildArgs.mArgs.push_back(mChildIDString);
+ 
+diff --git a/ipc/glue/GeckoChildProcessHost.h b/ipc/glue/GeckoChildProcessHost.h
+index 86bce1e6bb..9b83b38080 100644
+--- a/ipc/glue/GeckoChildProcessHost.h
++++ b/ipc/glue/GeckoChildProcessHost.h
+@@ -325,7 +325,7 @@ class GeckoChildProcessHost
+ 
+ nsCOMPtr<nsISerialEventTarget> GetIPCLauncher();
+ 
+-#ifdef MOZ_WIDGET_COCOA
++#ifdef XP_MACOSX
+ enum class MacOSChildProcessBundleType { EME, GPU, PKCS11, Default, Count };
+ 
+ nsLiteralCString GetChildProcessBundleNameForTesting(
+@@ -336,7 +336,7 @@ nsLiteralCString GetChildProcessBundleNameForTesting(
+ // without falling back to the branding macros.
+ bool ResolveChildProcessPathFromPlistForTesting(
+     MacOSChildProcessBundleType aBundleType, nsACString& aExecutablePath);
+-#endif  // MOZ_WIDGET_COCOA
++#endif  // XP_MACOSX
+ 
+ } /* namespace ipc */
+ } /* namespace mozilla */

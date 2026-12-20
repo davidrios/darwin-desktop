@@ -1,0 +1,105 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: David Rios <david.rios.gomes@gmail.com>
+Date: Tue, 24 Nov 2026 15:05:00 -0300
+Subject: [PATCH] Widget: shared widget code follows the toolkit on Darwin
+
+Sites in widget/ (outside widget/cocoa) where XP_MACOSX/XP_DARWIN means the
+Cocoa widget:
+
+- InProcessCompositorWidget.cpp: the generic CompositorWidget::CreateLocal
+  is Cocoa's; GTK has its own (InProcessGtkCompositorWidget.cpp), so both
+  would be defined.
+- TextRecognition.cpp: DoFindText is implemented in widget/cocoa (Vision);
+  elsewhere it is unsupported.
+- nsIWidget.cpp: tracking compositors for every window type is a Cocoa
+  workaround (bug 1306383).
+- nsBaseFilePicker.cpp: "the picker can read what we can't" is NSOpenPanel's
+  property; GTK's file chooser runs in our process.
+- InputData.cpp: the pinch-to-wheel delta formula is the AppKit
+  magnification one; GTK reports a scale.
+
+Kept as OS: GfxInfoBase's macOS version and blocklist matching (the OS is
+macOS), CUPS linked at build time, IME autocorrect, the
+WidgetRenderingContext GL member.
+---
+ widget/InProcessCompositorWidget.cpp | 2 +-
+ widget/InputData.cpp                 | 2 +-
+ widget/TextRecognition.cpp           | 4 ++--
+ widget/nsBaseFilePicker.cpp          | 2 +-
+ widget/nsIWidget.cpp                 | 2 +-
+ 5 files changed, 6 insertions(+), 6 deletions(-)
+
+diff --git a/widget/InProcessCompositorWidget.cpp b/widget/InProcessCompositorWidget.cpp
+index 777157e17e..2d8a347355 100644
+--- a/widget/InProcessCompositorWidget.cpp
++++ b/widget/InProcessCompositorWidget.cpp
+@@ -16,7 +16,7 @@ namespace widget {
+ // macOS doesn't have a platform-specific in process compositor,
+ // so it uses this implementation to create a generic in process
+ // compositor, when requested.
+-#if !defined(MOZ_WIDGET_SUPPORTS_OOP_COMPOSITING) || defined(XP_MACOSX)
++#if !defined(MOZ_WIDGET_SUPPORTS_OOP_COMPOSITING) || defined(MOZ_WIDGET_COCOA)
+ /* static */
+ RefPtr<CompositorWidget> CompositorWidget::CreateLocal(
+     const CompositorWidgetInitData& aInitData,
+diff --git a/widget/InputData.cpp b/widget/InputData.cpp
+index 06f0273153..1307c1662d 100644
+--- a/widget/InputData.cpp
++++ b/widget/InputData.cpp
+@@ -718,7 +718,7 @@ WidgetWheelEvent PinchGestureInput::ToWidgetEvent(nsIWidget* aWidget) const {
+ }
+ 
+ double PinchGestureInput::ComputeDeltaY(nsIWidget* aWidget) const {
+-#if defined(XP_DARWIN)
++#if defined(XP_DARWIN) && !defined(MOZ_WIDGET_GTK)
+   // This converts the pinch gesture value to a fake wheel event that has the
+   // control key pressed so that pages can implement custom pinch gesture
+   // handling. It may seem strange that this doesn't use a wheel event with
+diff --git a/widget/TextRecognition.cpp b/widget/TextRecognition.cpp
+index 88e296b620..7cf13bb79f 100644
+--- a/widget/TextRecognition.cpp
++++ b/widget/TextRecognition.cpp
+@@ -77,7 +77,7 @@ auto TextRecognition::FindText(gfx::DataSourceSurface& aSurface,
+   return DoFindText(aSurface, aLanguages);
+ }
+ 
+-#ifndef XP_MACOSX
++#ifndef MOZ_WIDGET_COCOA
+ auto TextRecognition::DoFindText(gfx::DataSourceSurface&,
+                                  const nsTArray<nsCString>&)
+     -> RefPtr<NativePromise> {
+@@ -86,7 +86,7 @@ auto TextRecognition::DoFindText(gfx::DataSourceSurface&,
+ #endif
+ 
+ bool TextRecognition::IsSupported() {
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+   return true;
+ #else
+   return false;
+diff --git a/widget/nsBaseFilePicker.cpp b/widget/nsBaseFilePicker.cpp
+index 1960f2f5b6..419fbe7a02 100644
+--- a/widget/nsBaseFilePicker.cpp
++++ b/widget/nsBaseFilePicker.cpp
+@@ -421,7 +421,7 @@ bool nsBaseFilePicker::IsPotentiallyReadableDirectory(nsIFile& aDirectory) {
+     return true;
+   }
+ 
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+   // On macOS, the file picker can read directories that our own process can't.
+   return true;
+ #else
+diff --git a/widget/nsIWidget.cpp b/widget/nsIWidget.cpp
+index ad452cda7e..e2e40a7ccc 100644
+--- a/widget/nsIWidget.cpp
++++ b/widget/nsIWidget.cpp
+@@ -1994,7 +1994,7 @@ void nsIWidget::CreateCompositor(int aWidth, int aHeight) {
+ 
+   // Only track compositors for top-level windows, since other window types
+   // may use the basic compositor.  Except on the OS X - see bug 1306383
+-#if defined(XP_MACOSX)
++#if defined(MOZ_WIDGET_COCOA)
+   bool getCompositorFromThisWindow = true;
+ #else
+   bool getCompositorFromThisWindow = mWindowType == WindowType::TopLevel;

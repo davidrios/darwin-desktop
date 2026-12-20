@@ -1,0 +1,28 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: David Rios <david.rios.gomes@gmail.com>
+Date: Tue, 24 Nov 2026 15:49:41 -0300
+Subject: [PATCH] FFmpeg: build the GTK video decoder without hardware decoding
+
+FFmpegVideoDecoder::IsLinuxHDR() is declared under MOZ_USE_HWDECODE &&
+MOZ_WIDGET_GTK but was defined under MOZ_WIDGET_GTK alone. MOZ_USE_HWDECODE
+comes with VAAPI, which is off for the GTK toolkit on Darwin (001-configure),
+so the definition didn't match any declaration. The definition now has the
+declaration's guard. (Also a latent upstream bug for Linux builds without
+VAAPI.)
+---
+ dom/media/platforms/ffmpeg/FFmpegVideoDecoder.cpp | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/dom/media/platforms/ffmpeg/FFmpegVideoDecoder.cpp b/dom/media/platforms/ffmpeg/FFmpegVideoDecoder.cpp
+index ddbf11e23f..1db7e2b4dc 100644
+--- a/dom/media/platforms/ffmpeg/FFmpegVideoDecoder.cpp
++++ b/dom/media/platforms/ffmpeg/FFmpegVideoDecoder.cpp
+@@ -1289,7 +1289,7 @@ static bool IsYUV420Sampling(const AVPixelFormat& aFormat) {
+          aFormat == AV_PIX_FMT_YUV420P10LE || aFormat == AV_PIX_FMT_YUV420P12LE;
+ }
+ 
+-#  if defined(MOZ_WIDGET_GTK)
++#  if defined(MOZ_USE_HWDECODE) && defined(MOZ_WIDGET_GTK)
+ bool FFmpegVideoDecoder<LIBAV_VER>::IsLinuxHDR() const {
+   if (!mInfo.mColorPrimaries || !mInfo.mTransferFunction) {
+     return false;

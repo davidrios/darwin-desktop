@@ -242,3 +242,95 @@ Keep as OS: osclientcerts (`toolkit/library/rust/shared/lib.rs:104`), cubeb-core
 **Prior art.** In the tree there are only fossils: `gfxPlatformGtk.cpp:60` (`__APPLE__`), `packager.mk` `Darwin_cocoa`, and the BSD portability in DMABuf. From memory, not verified (no web search done): MacPorts shipped GTK/X11 Firefox builds in the gtk2 era (Firefox 3.x–~17). Upstream removed non-Cocoa Mac support, so there is no current effort that I know of.
 
 **nixpkgs.** `default.nix:293` hardcodes cairo-cocoa. `:133` turns withWayland off on Darwin. `:373` drops pkg-config on Darwin. `:556-590` drops gtk3, fontconfig, pango, glib, xkbcommon and libdrm. All of these need Darwin overrides. Keep `stage-package` and the `.app` install. Put the pref overrides in `defaultPrefsFile`.
+
+## Port log
+
+Newest last. Work happens on branch `firefox-port` in the worktree `../darwin-desktop-firefox`; the compositor agent keeps `main`.
+
+### 2026-11-24: setup, configure, first compile rounds
+
+**Setup.**
+- `nix/pkgs/firefox.nix` (scope attribute `firefox-unwrapped`, flake package `firefox`): nixpkgs' `firefox-unwrapped` with `withWayland`, the scope's `gtk3`, pkg-config, wayland-scanner and the GTK/glib/pango/cairo/fontconfig/freetype/xkbcommon inputs. The `cairo-cocoa` flag is replaced by `cairo-gtk3-wayland-only`, plus `--disable-sandbox --disable-accessibility --disable-dbus`. Crash reporter, WebRTC and EME are off through the package's own options; LTO and debug symbols are off for now, for build time and to keep the link within 16 GB (revisit for the shipped build). The bring-up prefs (software WebRender, no GPU process, Linux `ui.key.*`) go into `Contents/Resources/browser/defaults/preferences/darwin-wayland-prefs.js`.
+- Source: `firefox-unwrapped.src` unpacked into `build/firefox/` as a git repository: commit 1 pristine, branch `base` = nixpkgs' two patches, queue commits on `main`. 7.5 GB with the objdir still to come.
+- Dev loop, from the worktree root:
+  ```
+  nix build .#firefox.mozconfig && cp -f result build/firefox/mozconfig   # once, and after changing flags
+  nix develop .#firefox --command bash -c 'unset AS; cd build/firefox;
+    export MOZBUILD_STATE_PATH=$PWD/../mozbuild-state MACH_BUILD_PYTHON_NATIVE_PACKAGE_SOURCE=system MOZ_NOSPAM=1;
+    ./mach configure && ./mach build --keep-going'
+  ```
+- Gotchas found:
+  - **configure searches `~/.cargo/bin` before `PATH`**, so it picked rustup's rustc 1.96 over the build's 1.99.1. The generated mozconfig sets `RUSTC`, `CARGO` and `RUSTDOC` to the Nix toolchain.
+  - **`AS` must be unset in the shell** (as nixpkgs' preConfigure does, Mozilla bug 1497286). With `nix develop`'s `AS=as`, configure takes the cctools `as` as the assembler, which can't assemble libopus's aarch64 `.S` files (GAS macros with named arguments). An `unset AS` inside the mozconfig doesn't reach make.
+  - `git tag` in `build/firefox` asks for a signature (global `tag.gpgSign`); the base is a branch instead. Commits there are unsigned (`commit.gpgsign false` in that scratch repository only): they're exported as patches, never pushed.
+
+**Stage 1, configure: done.** `001-configure`. Checked: `MOZ_WIDGET_TOOLKIT=gtk`, `MOZ_WIDGET_GTK`, `MOZ_WAYLAND`, `XP_DARWIN`, `XP_MACOSX`, `OS_ARCH=Darwin`; no `MOZ_X11`, `MOZ_WIDGET_COCOA`, `MOZ_ENABLE_VAAPI`, `MOZ_ENABLE_V4L2`, `MOZ_ENABLE_DBUS`, `MOZ_APPLEMEDIA`; `USE_FC_FREETYPE` set (gfxFcPlatformFontList is still built, unused). `MOZ_AUDIOUNIT_RUST` set.
+
+**Stage 2, compile: in progress.**
+- Chains (`003-chains`): a scan (`#if` groups where a branch naming `XP_MACOSX`/`XP_DARWIN`/`__APPLE__` precedes one naming `MOZ_WIDGET_GTK`/`MOZ_WAYLAND`/`MOZ_X11`, outside third_party and tests) found 19, not 20. Each was read:
+
+  | Site | Decision |
+  |---|---|
+  | `widget/NativeKeyToDOMKeyName.inc`, `NativeKeyToDOMCodeName.inc` | toolkit (GTK tables) |
+  | `gfx/thebes/gfxPlatform.cpp` ×3 | toolkit (`gfxPlatformGtk`) |
+  | `gfx/webrender_bindings/RenderCompositor.cpp` (209 and the OGL fallback at 265), `RenderCompositorNative.cpp`, `RenderCompositorLayerNative.cpp` | toolkit (Wayland) |
+  | `gfx/layers/ImageContainer.h`, `dom/media/ImagePixelFormat.cpp`, `dom/media/webcodecs/VideoDecoder.cpp` | both: MacIOSurface is built by OS, DMABuf for GTK; the bodies already use separate `#ifdef`s |
+  | `layout/base/nsLayoutUtils.cpp` (RFP system font) | toolkit |
+  | `StaticPrefList.yaml` `layers.gpu-process.enabled` | toolkit (off) |
+  | `gfx/2d/Factory.cpp` ×2, `dom/canvas/DrawTargetWebgl.cpp` | OS (fonts stay `FontType::MAC`) |
+  | `security/manager/ssl/OSKeyStore.cpp` ×2 | OS (Keychain) |
+  | `ipc/glue/GeckoChildProcessHost.cpp` | OS (Mac launcher) |
+
+- Fonts (`004-fonts`): Core Text as decided. Found on the way: `gfxMacFont.cpp:140` static-casts the platform to `gfxPlatformMac` for the anti-aliasing threshold, which with `gfxPlatformGtk` reads garbage silently.
+- wl_shm (`002-wl-shm`): fd-based allocator under `XP_DARWIN`; only `SHMBufSurfaceRGBA` used `ipc::shared_memory` for a Wayland pool.
+- GIO (`006-gio`): first compile error was `<gio/gdesktopappinfo.h>` (as in GTK and waybar).
+- Startup (`007-startup`) and shortcuts (`008-shortcuts`) written ahead of the compiler; see `patches/README.md`.
+- **Fluent `PLATFORM()`** (`intl/l10n/rust/fluent-ffi/src/bundle.rs`) is chosen by `cfg!(target_os)`, so `.ftl` shortcut keys and labels would take their macOS variants even though `AppConstants.platform` is "linux". Not in the survey; fixed in `008-shortcuts` with a `mozbuild::config::MOZ_WIDGET_TOOLKIT` constant (one Rust line plus `Cargo.lock`).
+- **Profile location** (decided, `docs/decisions.md`): the Linux one.
+
+**Stage 2, compile: done** (three rounds, 121 → 22 → 1 errors). **Stage 3, link: done** (five rounds of undefined symbols).
+
+What the compiler and linker found beyond the survey (all in the queue, `patches/README.md`):
+- `OS_TARGET` is `"Darwin"` in moz.build, not `"OSX"` (`target.os` in configure is `OSX`). A first round of OS conditions silently matched nothing.
+- MacIOSurface: the survey suggested building it by OS. That drags in CGL, Metal and the CoreAnimation compositor; Mozilla builds the whole family by toolkit and guards its users by OS, so the users' guards now follow the toolkit instead (`010-surfaces`).
+- Many Darwin helpers built by toolkit: `nsILocalFileMac` (Core Services; nsLocalFileUnix implements it on macOS), `MacAutoreleasePool`, the kqueue timer monitor, `ProcInfo.mm`, the Mac `PoisonIOInterposer`, the network link service, cubeb's run loop, Skia's Core Text ports. libcubeb defines `USE_AUDIOUNIT_RUST` by toolkit, not by OS as the survey says.
+- The fontconfig font stack can't coexist with Core Text page fonts: `ScaledFontFontconfig` uses WebRender's Linux font options, which the macOS Rust build doesn't have. Not built on Darwin; cairo's Quartz backend is (Core Text fonts reach cairo for printing through it).
+- `third_party/wayland-proxy` needed the same socket-flag port as reis.
+- An upstream guard mismatch in FFmpeg (`IsLinuxHDR`) shows up with VAAPI off.
+
+**Stage 4, start: done (2026-11-24, 19:18).**
+- `Firefox.app/Contents/MacOS/firefox --version` prints `Mozilla Firefox 160.0.1` (162.0.1 since 2026-12-20).
+- `--headless --screenshot` of a test page works, with a clean log: text in the system font through Core Text, CJK, Arabic shaping, Apple Color Emoji, a CSS gradient with rounded corners, rendered by content processes with software WebRender.
+- Problems on the way, all toolkit-vs-OS:
+  - `Couldn't load XPCOM`: libxul was `libxul.dylib`, while the stub loads `XUL` on macOS (`015-bundle`).
+  - `dependentlibs.list` named `libXUL.dylib`; APFS is case-insensitive, so it silently loaded a stale `libxul.dylib` from before a fix, which made one fix look ineffective for a round.
+  - Every child failed `bootstrap_look_up` (0x44e): upstream gates the parent's Mach `bootstrap_check_in` on `MOZ_WIDGET_COCOA` while the child's lookup is `XP_MACOSX` (`013-ipc`).
+  - Children ran as `firefox -contentproc`; on macOS their GRE dir is derived from the plugin-container.app path, so `resource://gre` modules were "missing" (`013-ipc`).
+  - The startup components manifest registered a Cocoa-only module (`008-shortcuts`).
+- Test harness notes: macOS has no `timeout`; `perl -e 'alarm N; exec @ARGV' …` stands in. The headless runs were made outside the assistant's command sandbox (to rule it out for the Mach failure, which turned out to be the bug above); whether they work inside it wasn't checked.
+
+**Nix package: builds (2026-11-24, 22:20).** `nix build .#firefox` applies the queue to the release tarball and produces `$out/Applications/Firefox.app`; its install check prints the version, and the headless screenshot test gives the same result as the dev build. About 55 minutes per build here (no LTO, 8 cores). Two packaging rounds:
+- `stage-package` wanted Cocoa-only manifest entries (Frameworks/ChannelPrefs, cursors, MainMenu.nib): `015-bundle`.
+- The packager's llvm-strip failed on `Contents/MacOS/firefox`. nixpkgs passes `--disable-strip --disable-install-strip` only with debug symbols, which are off here; the package now passes them itself and stdenv's fixup strips.
+- Harmless: a `Segmentation fault: 11` from a shell loop in nixpkgs' fixup phase (patching interpreter paths); the phase continues.
+
+**Iteration speed.** A rebuild after an autosquash rebase took about 20 minutes, because rebasing rewrites every file touched by a later commit. Fixups are committed as they come and squashed only before exporting.
+
+### 2026-12-20: update to Firefox 162.0.1
+
+- **Version:** nixpkgs-unstable packages 162.0.1; the project's pinned nixpkgs still has 160.0.1. The package now pins 162's source itself (`decisions.md`, 2026-12-20). nixpkgs' `build-mozilla-mach` changed only in ways that don't apply here (macOS SDK 27, a new `--enable-rust-simd` default, NSS for Linux), plus one that does: 162 requires the macOS 27.2 SDK, which nixpkgs reverts for older SDKs; the package does the same, back to 26.5, which the pin provides.
+- **Rebase:** all 15 patches moved over (`build/firefox`: `pristine162`, `base162`, `main162`; the 160 queue is kept on `base`/`main160`). Hand merges in `002-wl-shm` (162 adds strides to SHM surfaces), `004-fonts` (the anti-aliasing threshold moved to `FinishInitFontMetrics`), `005-link` (ProcInfo gained an Android branch), `008-shortcuts` (the customize-mode footer became `moz-button`s), `010-surfaces` (SharedSurface, VR). One change dropped out of `009-widget`: 162 gives Wayland the same move-only `RecvPCompositorWidgetConstructor` as macOS, so GTK's init data matches with no patch.
+- **Chain scan on 162:** two new `XP_DARWIN … #elif MOZ_WIDGET_GTK` chains, both font-type selections (`gfx/2d/Factory.cpp` font descriptors, `gfx/layers/wr/WebRenderBridgeParent.cpp` `ValidateFontDescriptor`): kept on the Mac branch (Core Text).
+- **Build:** 162 removed `gfxCoreTextShaper` (HarfBuzz shapes Mac fonts too). Two compile errors: a new `GDesktopAppInfo` use (`CreateAppFromExecutable`, now "not implemented" on Darwin as on OpenBSD) and a missing include in the new `BufferSurface.cpp` (`016-buffersurface`). No new link errors.
+- A merge-day clobber was required; `mach clobber` failed on the 160-era Python virtualenv (`ModuleNotFoundError: mozshellutil`), so the objdir was removed by hand.
+- **Stage 4 on 162:** `firefox --version` prints `Mozilla Firefox 162.0.1`; the headless screenshot matches 160's, with a clean log.
+- **Nix package on 162:** builds first time (`nix build .#firefox`), install check prints the version, and its headless screenshot is byte-identical to the dev build's.
+
+**Not done yet:**
+- Stage 5, first window under the compositor: needs the owner (no Screen Recording here). Command: `COMPOSITOR=$PWD/compositor/target/debug/compositor nix run .#session -- -- $(nix build .#firefox --print-out-paths)/Applications/Firefox.app/Contents/MacOS/firefox` (or `nix run .#session -- -- …` with the packaged compositor). The package isn't on the session's `PATH` yet (stage 8); for the dev build, `build/firefox/objdir/dist/Firefox.app/Contents/MacOS/firefox` (no package prefs there: add `-profile` with a `user.js` carrying `nix/pkgs/firefox.nix`'s prefs).
+- The ~850 other `XP_MACOSX` sites were not audited one by one. The compiler found what fails to build; behaviour that compiles either way (as the Mach check-in did) is only found at run time. Most likely places: widget/, dom/events, layout/xul, gfx/layers, toolkit/components.
+- Remoting is off until D-Bus (M3 step 3): a second `firefox` while one runs will say the profile is in use.
+- `--disable-sandbox`, no crash reporter, no updater, no WebRTC, no EME, no accessibility, WebGPU and WebGL off: revisit after it runs.
+- Autorelease pools: the Cocoa-only ones in nsAppRunner (around the event loop) are gone with GTK; Core Text on the main thread may log "autoreleased with no pool in place" or leak a little. Watch for it.
+- The bundle's Info.plist is Cocoa's (NSPrincipalClass etc.); harmless when the binary is run directly, but Launch Services would treat it as an app if opened with `open`.
+- Nothing checked by hand.

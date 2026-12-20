@@ -1,0 +1,514 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: David Rios <david.rios.gomes@gmail.com>
+Date: Tue, 24 Nov 2026 14:54:36 -0300
+Subject: [PATCH] Link: build and link the Darwin helpers by OS, not by toolkit
+
+Darwin sources are mostly selected by OS (Mach IPC, sandbox, profiler,
+media, CoreAudio), but some of the helpers and frameworks they use were
+selected by toolkit == cocoa, which leaves the GTK toolkit on Darwin with
+missing headers and symbols. These are now built for OS_TARGET == Darwin
+too:
+
+- toolkit/library/moz.build: link the macOS frameworks (AppKit is harmless
+  without an NSApplication) and cups; ChannelPrefs stays Cocoa-only.
+- xpcom/base: MacHelpers and nsMacUtilsImpl (used by the sandbox,
+  GeckoChildProcessHost, ContentChild, workers, PAC, fingerprinting
+  characteristics, whose /xpcom/base include paths follow); the
+  nsMacPreferencesReader stays Cocoa-only.
+- xpcom/io: nsILocalFileMac and CocoaFileUtils. nsLocalFileUnix implements
+  nsILocalFileMac on macOS whatever the toolkit (its MOZ_WIDGET_COCOA guards
+  become XP_MACOSX), so the OS-built users (directory provider, profile
+  service, IOUtils, external helper apps) keep working. Reveal/Launch still
+  choose GIO first with GTK.
+- xpcom/threads: the kqueue TimerThreadMonitor (the header picks it by
+  XP_MACOSX already).
+- toolkit/xre: MacAutoreleasePool (Foundation only); js/xpconnect/shell:
+  xpcshell's autorelease pool helpers; dom/media/systemservices:
+  OSXRunLoopSingleton (used by cubeb's CoreAudio run loop).
+- toolkit/components/processtools: ProcInfo.mm (Mach task info).
+- xpcom/build: the Mac PoisonIOInterposer (late-write checks, dyld/Mach).
+- netwerk/system/mac and its network-link-service registration
+  (SystemConfiguration).
+- media/libcubeb: cubeb_osx_run_loop and USE_AUDIOUNIT_RUST, matching the
+  cubeb_coreaudio_rust gkrust feature below.
+- toolkit/library: also link IOSurface (wgpu's macOS Rust code uses it).
+- widget: cocoa/nsCocoaFeatures.mm (Foundation and sysctl only), used by
+  the profiler, media, ScaledFontMac and IPC.
+- nsAutoreleasePool comes from nsCocoaUtils (widget/cocoa); without Cocoa,
+  nsCocoaFeatures and CocoaFileUtils alias it to MacAutoreleasePool.
+- gkrust-features: cubeb_coreaudio_rust follows the OS, as libcubeb's
+  USE_AUDIOUNIT_RUST does.
+- GLContextProvider.h: CGL is the default provider only for Cocoa (it is not
+  built for gtk; GLContextProviderLinux is).
+---
+ dom/media/systemservices/moz.build            |  2 +-
+ dom/workers/moz.build                         |  2 +-
+ gfx/gl/GLContextProvider.h                    |  2 +-
+ js/xpconnect/shell/moz.build                  |  2 +-
+ media/libcubeb/src/moz.build                  |  2 +-
+ netwerk/base/moz.build                        |  2 +-
+ netwerk/build/components.conf                 |  2 +-
+ netwerk/system/moz.build                      |  3 ++-
+ toolkit/components/processtools/moz.build     |  7 ++++---
+ .../components/resistfingerprinting/moz.build |  2 +-
+ toolkit/library/moz.build                     |  7 ++++++-
+ toolkit/library/rust/gkrust-features.mozbuild |  5 ++++-
+ toolkit/xre/moz.build                         |  9 +++++++++
+ widget/cocoa/nsCocoaFeatures.mm               |  8 +++++++-
+ widget/moz.build                              | 10 ++++++++++
+ xpcom/base/moz.build                          | 19 ++++++++++++-------
+ xpcom/build/moz.build                         |  2 +-
+ xpcom/io/CocoaFileUtils.mm                    |  8 +++++++-
+ xpcom/io/moz.build                            |  6 ++++--
+ xpcom/io/nsLocalFileUnix.cpp                  | 12 ++++++------
+ xpcom/io/nsLocalFileUnix.h                    |  6 +++---
+ xpcom/threads/moz.build                       |  3 ++-
+ 22 files changed, 85 insertions(+), 36 deletions(-)
+
+diff --git a/dom/media/systemservices/moz.build b/dom/media/systemservices/moz.build
+index f2c558282e..e0676b1509 100644
+--- a/dom/media/systemservices/moz.build
++++ b/dom/media/systemservices/moz.build
+@@ -76,7 +76,7 @@ if CONFIG["MOZ_WEBRTC"]:
+ if CONFIG["OS_TARGET"] == "Android":
+     DEFINES["WEBRTC_ANDROID"] = True
+ 
+-if CONFIG["MOZ_WIDGET_TOOLKIT"] == "cocoa":
++if CONFIG["MOZ_WIDGET_TOOLKIT"] == "cocoa" or CONFIG["OS_TARGET"] == "Darwin":
+     UNIFIED_SOURCES += ["OSXRunLoopSingleton.cpp"]
+     EXPORTS += ["OSXRunLoopSingleton.h"]
+ 
+diff --git a/dom/workers/moz.build b/dom/workers/moz.build
+index cfa7b84392..850a3b9787 100644
+--- a/dom/workers/moz.build
++++ b/dom/workers/moz.build
+@@ -87,7 +87,7 @@ LOCAL_INCLUDES += [
+     "/xpcom/threads",
+ ]
+ 
+-if CONFIG["MOZ_WIDGET_TOOLKIT"] == "cocoa":
++if CONFIG["MOZ_WIDGET_TOOLKIT"] == "cocoa" or CONFIG["OS_TARGET"] == "Darwin":
+     LOCAL_INCLUDES += [
+         "/xpcom/base",
+     ]
+diff --git a/gfx/gl/GLContextProvider.h b/gfx/gl/GLContextProvider.h
+index b79089334a..6629c9f37f 100644
+--- a/gfx/gl/GLContextProvider.h
++++ b/gfx/gl/GLContextProvider.h
+@@ -36,7 +36,7 @@ namespace gl {
+ #  define DEFAULT_IMPL WGL
+ #endif
+ 
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+ #  define GL_CONTEXT_PROVIDER_NAME GLContextProviderCGL
+ #  include "GLContextProviderImpl.h"
+ #  undef GL_CONTEXT_PROVIDER_NAME
+diff --git a/js/xpconnect/shell/moz.build b/js/xpconnect/shell/moz.build
+index cbbf938799..e906a51cd2 100644
+--- a/js/xpconnect/shell/moz.build
++++ b/js/xpconnect/shell/moz.build
+@@ -14,7 +14,7 @@ if CONFIG["FUZZING_INTERFACES"]:
+     else:
+         USE_LIBS += ["fuzzer-interface"]
+ 
+-if CONFIG["MOZ_WIDGET_TOOLKIT"] == "cocoa":
++if CONFIG["MOZ_WIDGET_TOOLKIT"] == "cocoa" or CONFIG["OS_TARGET"] == "Darwin":
+     SOURCES += [
+         "xpcshellMacUtils.mm",
+     ]
+diff --git a/media/libcubeb/src/moz.build b/media/libcubeb/src/moz.build
+index 124908573c..0aadaca25d 100644
+--- a/media/libcubeb/src/moz.build
++++ b/media/libcubeb/src/moz.build
+@@ -68,7 +68,7 @@ if CONFIG['MOZ_AUDIOUNIT_RUST']:
+     SOURCES += [
+         'cubeb_audiounit.cpp',
+     ]
+-    if CONFIG['MOZ_WIDGET_TOOLKIT'] == 'cocoa':
++    if CONFIG['MOZ_WIDGET_TOOLKIT'] == 'cocoa' or CONFIG['OS_TARGET'] == 'Darwin':
+         SOURCES += [
+             'cubeb_osx_run_loop.c',
+         ]
+diff --git a/netwerk/base/moz.build b/netwerk/base/moz.build
+index 4ad95d800e..951b923ab8 100644
+--- a/netwerk/base/moz.build
++++ b/netwerk/base/moz.build
+@@ -336,7 +336,7 @@ LOCAL_INCLUDES += [
+     "/xpcom/components",
+ ]
+ 
+-if CONFIG["MOZ_WIDGET_TOOLKIT"] == "cocoa":
++if CONFIG["MOZ_WIDGET_TOOLKIT"] == "cocoa" or CONFIG["OS_TARGET"] == "Darwin":
+     LOCAL_INCLUDES += [
+         "/xpcom/base",
+     ]
+diff --git a/netwerk/build/components.conf b/netwerk/build/components.conf
+index fa718393c5..fd3007a85b 100644
+--- a/netwerk/build/components.conf
++++ b/netwerk/build/components.conf
+@@ -862,7 +862,7 @@ if toolkit == 'windows':
+         'headers': ['/netwerk/system/win32/nsNotifyAddrListener.h'],
+         'init_method': 'Init',
+     }
+-elif toolkit == 'cocoa':
++elif toolkit == 'cocoa' or buildconfig.substs['OS_TARGET'] == 'Darwin':
+     link_service = {
+         'type': 'nsNetworkLinkService',
+         'headers': ['/netwerk/system/mac/nsNetworkLinkService.h'],
+diff --git a/netwerk/system/moz.build b/netwerk/system/moz.build
+index e5689da9b4..5462cae7dc 100644
+--- a/netwerk/system/moz.build
++++ b/netwerk/system/moz.build
+@@ -5,7 +5,8 @@
+ if CONFIG["OS_ARCH"] == "WINNT":
+     DIRS += ["win32"]
+ 
+-if CONFIG["MOZ_WIDGET_TOOLKIT"] == "cocoa":
++# SystemConfiguration: by OS (the GTK toolkit on Darwin too).
++if CONFIG["MOZ_WIDGET_TOOLKIT"] == "cocoa" or CONFIG["OS_TARGET"] == "Darwin":
+     DIRS += ["mac"]
+ 
+ if CONFIG["TARGET_OS"] == "iOS":
+diff --git a/toolkit/components/processtools/moz.build b/toolkit/components/processtools/moz.build
+index 7b5eef9853..37003afc04 100644
+--- a/toolkit/components/processtools/moz.build
++++ b/toolkit/components/processtools/moz.build
+@@ -37,7 +37,10 @@ MOCHITEST_MANIFESTS += ["tests/mochitest/mochitest.toml"]
+ 
+ # Platform-specific implementations of `ProcInfo`.
+ toolkit = CONFIG["MOZ_WIDGET_TOOLKIT"]
+-if toolkit == "gtk":
++if toolkit in ("cocoa", "uikit") or CONFIG["OS_TARGET"] == "Darwin":
++    # Mach task info: by OS (the GTK toolkit on Darwin too).
++    UNIFIED_SOURCES += ["ProcInfo.mm"]
++elif toolkit == "gtk":
+     if CONFIG["OS_TARGET"] in ("FreeBSD", "OpenBSD"):
+         UNIFIED_SOURCES += ["ProcInfo_bsd.cpp"]
+     elif CONFIG["OS_TARGET"] == "SunOS":
+@@ -53,8 +56,6 @@ elif toolkit == "windows":
+         "CpuInfo_win.cpp",
+         "ProcInfo_win.cpp",
+     ]
+-elif toolkit in ("cocoa", "uikit"):
+-    UNIFIED_SOURCES += ["ProcInfo.mm"]
+ elif toolkit == "android":
+     EXPORTS.mozilla += [
+         "ProcInfoChild.h",
+diff --git a/toolkit/components/resistfingerprinting/moz.build b/toolkit/components/resistfingerprinting/moz.build
+index a4bb89bd34..276cc92f62 100644
+--- a/toolkit/components/resistfingerprinting/moz.build
++++ b/toolkit/components/resistfingerprinting/moz.build
+@@ -26,7 +26,7 @@ LOCAL_INCLUDES += [
+     "/gfx/thebes",
+ ]
+ 
+-if CONFIG["MOZ_WIDGET_TOOLKIT"] == "cocoa":
++if CONFIG["MOZ_WIDGET_TOOLKIT"] == "cocoa" or CONFIG["OS_TARGET"] == "Darwin":
+     LOCAL_INCLUDES += [
+         "/xpcom/base",
+     ]
+diff --git a/toolkit/library/moz.build b/toolkit/library/moz.build
+index 671c32b2d8..356fed0cb9 100644
+--- a/toolkit/library/moz.build
++++ b/toolkit/library/moz.build
+@@ -219,7 +219,9 @@ if CONFIG["OS_ARCH"] == "Darwin":
+         "-framework Security",
+     ]
+ 
+-if CONFIG["MOZ_WIDGET_TOOLKIT"] == "cocoa":
++# The Darwin code built by OS (Mach IPC, CoreAudio, location, printing...)
++# needs these whatever the toolkit, so the GTK toolkit on Darwin links them too.
++if CONFIG["MOZ_WIDGET_TOOLKIT"] == "cocoa" or CONFIG["OS_TARGET"] == "Darwin":
+     OS_LIBS += [
+         "-framework AddressBook",
+         "-framework AppKit",
+@@ -231,12 +233,15 @@ if CONFIG["MOZ_WIDGET_TOOLKIT"] == "cocoa":
+         "-framework CoreMIDI",
+         "-framework CoreServices",
+         "-framework IOKit",
++        "-framework IOSurface",
+         "-framework OpenGL",
+         "-framework ServiceManagement",
+         "-framework SystemConfiguration",
+         "-weak_framework ScreenCaptureKit",
+         "cups",
+     ]
++
++if CONFIG["MOZ_WIDGET_TOOLKIT"] == "cocoa":
+     USE_LIBS += [
+         "ChannelPrefs",
+     ]
+diff --git a/toolkit/library/rust/gkrust-features.mozbuild b/toolkit/library/rust/gkrust-features.mozbuild
+index 44206cc469..b5213fbb44 100644
+--- a/toolkit/library/rust/gkrust-features.mozbuild
++++ b/toolkit/library/rust/gkrust-features.mozbuild
+@@ -21,7 +21,10 @@ if CONFIG["MOZ_WEBRENDER_DEBUGGER"]:
+ if CONFIG["MOZ_PULSEAUDIO"]:
+     gkrust_features += ["cubeb_pulse_rust"]
+ 
+-if CONFIG["MOZ_AUDIOUNIT_RUST"] and CONFIG["MOZ_WIDGET_TOOLKIT"] == "cocoa":
++# By OS: libcubeb defines USE_AUDIOUNIT_RUST for Darwin (media/libcubeb/src).
++if CONFIG["MOZ_AUDIOUNIT_RUST"] and (
++    CONFIG["MOZ_WIDGET_TOOLKIT"] == "cocoa" or CONFIG["OS_TARGET"] == "Darwin"
++):
+     gkrust_features += ["cubeb_coreaudio_rust"]
+ 
+ if CONFIG["MOZ_RUST_SIMD"]:
+diff --git a/toolkit/xre/moz.build b/toolkit/xre/moz.build
+index 83bc148739..a4384e3063 100644
+--- a/toolkit/xre/moz.build
++++ b/toolkit/xre/moz.build
+@@ -133,6 +133,15 @@ else:
+         "nsNativeAppSupportDefault.cpp",
+     ]
+ 
++if CONFIG["MOZ_WIDGET_TOOLKIT"] == "gtk" and CONFIG["OS_TARGET"] == "Darwin":
++    # Foundation only; used by code built by OS (XPCOM init, font lists).
++    EXPORTS.mozilla += [
++        "MacAutoreleasePool.h",
++    ]
++    UNIFIED_SOURCES += [
++        "MacAutoreleasePool.mm",
++    ]
++
+ if CONFIG["MOZ_HAS_REMOTE"]:
+     LOCAL_INCLUDES += [
+         "../components/remote",
+diff --git a/widget/cocoa/nsCocoaFeatures.mm b/widget/cocoa/nsCocoaFeatures.mm
+index f0666e56d0..99a9267e0e 100644
+--- a/widget/cocoa/nsCocoaFeatures.mm
++++ b/widget/cocoa/nsCocoaFeatures.mm
+@@ -23,7 +23,13 @@
+ #define MACOS_VERSION_27_0_HEX 0x001B0000
+ 
+ #include "nsCocoaFeatures.h"
+-#include "nsCocoaUtils.h"
++#ifdef MOZ_WIDGET_COCOA
++#  include "nsCocoaUtils.h"
++#else
++// nsCocoaUtils (widget/cocoa) isn't built with the GTK toolkit.
++#  include "mozilla/MacAutoreleasePool.h"
++using nsAutoreleasePool = mozilla::MacAutoreleasePool;
++#endif
+ #include "nsDebug.h"
+ #include "nsObjCExceptions.h"
+ 
+diff --git a/widget/moz.build b/widget/moz.build
+index 793766ff74..e98667c57c 100644
+--- a/widget/moz.build
++++ b/widget/moz.build
+@@ -56,6 +56,16 @@ XPCOM_MANIFESTS += [
+ if toolkit in ("android", "cocoa", "gtk", "uikit", "windows"):
+     DIRS += [toolkit]
+ 
++# The GTK toolkit on Darwin: nsCocoaFeatures (macOS version checks, Foundation
++# only) is used by code built by OS (profiler, media, ScaledFontMac, IPC).
++if toolkit == "gtk" and CONFIG["OS_TARGET"] == "Darwin":
++    EXPORTS += [
++        "cocoa/nsCocoaFeatures.h",
++    ]
++    SOURCES += [
++        "cocoa/nsCocoaFeatures.mm",
++    ]
++
+ if toolkit == "cocoa":
+     XPIDL_SOURCES += [
+         "nsICocoaAppShellTestUtils.idl",
+diff --git a/xpcom/base/moz.build b/xpcom/base/moz.build
+index c5b6e7dcc6..fb7852b632 100644
+--- a/xpcom/base/moz.build
++++ b/xpcom/base/moz.build
+@@ -35,13 +35,22 @@ if CONFIG["MOZ_WIDGET_TOOLKIT"] == "cocoa":
+         "nsIMacPreferencesReader.idl",
+     ]
+     EXPORTS.mozilla += [
+-        "MacHelpers.h",
+         "nsMacPreferencesReader.h",
++    ]
++    UNIFIED_SOURCES += [
++        "nsMacPreferencesReader.mm",
++    ]
++# Used by code built by OS (sandbox, child process launch, ContentChild).
++if CONFIG["MOZ_WIDGET_TOOLKIT"] == "cocoa" or CONFIG["OS_TARGET"] == "Darwin":
++    EXPORTS.mozilla += [
++        "MacHelpers.h",
+         "nsMacUtilsImpl.h",
+     ]
+     UNIFIED_SOURCES += [
+         "MacHelpers.mm",
+-        "nsMacPreferencesReader.mm",
++    ]
++    SOURCES += [
++        "nsMacUtilsImpl.cpp",
+     ]
+ if CONFIG["OS_ARCH"] == "Darwin":
+     EXPORTS += [
+@@ -285,11 +294,7 @@ GeneratedFile(
+     inputs=extra_errors,
+ )
+ 
+-if CONFIG["MOZ_WIDGET_TOOLKIT"] == "cocoa":
+-    SOURCES += [
+-        "nsMacUtilsImpl.cpp",
+-    ]
+-elif CONFIG["MOZ_WIDGET_TOOLKIT"] == "windows":
++if CONFIG["MOZ_WIDGET_TOOLKIT"] == "windows":
+     SOURCES += [
+         "nsCrashOnException.cpp",
+     ]
+diff --git a/xpcom/build/moz.build b/xpcom/build/moz.build
+index 4675d829d8..5ccee46840 100644
+--- a/xpcom/build/moz.build
++++ b/xpcom/build/moz.build
+@@ -32,7 +32,7 @@ if CONFIG["OS_ARCH"] == "WINNT":
+         "PoisonIOInterposerBase.cpp",
+         "PoisonIOInterposerWin.cpp",
+     ]
+-elif CONFIG["MOZ_WIDGET_TOOLKIT"] == "cocoa":
++elif CONFIG["MOZ_WIDGET_TOOLKIT"] == "cocoa" or CONFIG["OS_TARGET"] == "Darwin":
+     UNIFIED_SOURCES += [
+         "PoisonIOInterposerBase.cpp",
+         "PoisonIOInterposerMac.cpp",
+diff --git a/xpcom/io/CocoaFileUtils.mm b/xpcom/io/CocoaFileUtils.mm
+index 10b71a4c70..e3b4ec70e5 100644
+--- a/xpcom/io/CocoaFileUtils.mm
++++ b/xpcom/io/CocoaFileUtils.mm
+@@ -3,7 +3,13 @@
+  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
+ 
+ #include "CocoaFileUtils.h"
+-#include "nsCocoaUtils.h"
++#ifdef MOZ_WIDGET_COCOA
++#  include "nsCocoaUtils.h"
++#else
++// nsCocoaUtils (widget/cocoa) isn't built with the GTK toolkit.
++#  include "mozilla/MacAutoreleasePool.h"
++using nsAutoreleasePool = mozilla::MacAutoreleasePool;
++#endif
+ #include <Cocoa/Cocoa.h>
+ #include "nsObjCExceptions.h"
+ #include "nsDebug.h"
+diff --git a/xpcom/io/moz.build b/xpcom/io/moz.build
+index 38bfd488da..acffe2906a 100644
+--- a/xpcom/io/moz.build
++++ b/xpcom/io/moz.build
+@@ -39,7 +39,9 @@ XPIDL_SOURCES += [
+     "nsIUnicharOutputStream.idl",
+ ]
+ 
+-if CONFIG["MOZ_WIDGET_TOOLKIT"] == "cocoa":
++# nsILocalFileMac (Core Services, Foundation) is the macOS nsIFile whatever the
++# toolkit; code built by OS uses it.
++if CONFIG["MOZ_WIDGET_TOOLKIT"] == "cocoa" or CONFIG["OS_TARGET"] == "Darwin":
+     XPIDL_SOURCES += [
+         "nsILocalFileMac.idl",
+     ]
+@@ -146,7 +148,7 @@ UNIFIED_SOURCES += [
+     "SpecialSystemDirectory.cpp",
+ ]
+ 
+-if CONFIG["MOZ_WIDGET_TOOLKIT"] == "cocoa":
++if CONFIG["MOZ_WIDGET_TOOLKIT"] == "cocoa" or CONFIG["OS_TARGET"] == "Darwin":
+     UNIFIED_SOURCES += [
+         "CocoaFileUtils.mm",
+     ]
+diff --git a/xpcom/io/nsLocalFileUnix.cpp b/xpcom/io/nsLocalFileUnix.cpp
+index 2469756c6d..f9b768b4d3 100644
+--- a/xpcom/io/nsLocalFileUnix.cpp
++++ b/xpcom/io/nsLocalFileUnix.cpp
+@@ -54,7 +54,7 @@
+ #  endif
+ #endif
+ 
+-#ifdef MOZ_WIDGET_COCOA
++#ifdef XP_MACOSX
+ #  include <Carbon/Carbon.h>
+ 
+ #  include "CocoaFileUtils.h"
+@@ -290,7 +290,7 @@ nsLocalFile::nsLocalFile() = default;
+ 
+ nsLocalFile::nsLocalFile(const nsLocalFile& aOther) : mPath(aOther.mPath) {}
+ 
+-#ifdef MOZ_WIDGET_COCOA
++#ifdef XP_MACOSX
+ NS_IMPL_ISUPPORTS(nsLocalFile, nsILocalFileMac, nsIFile)
+ #else
+ NS_IMPL_ISUPPORTS(nsLocalFile, nsIFile)
+@@ -2029,11 +2029,11 @@ nsLocalFile::IsExecutable(bool* aResult) {
+   if (dotIdx != kNotFound) {
+     // Search for any of the set of executable extensions.
+     static const char* const executableExts[] = {
+-#ifdef MOZ_WIDGET_COCOA
++#ifdef XP_MACOSX
+         ".afploc",  // Can point to other files.
+ #endif
+         ".air",  // Adobe AIR installer
+-#ifdef MOZ_WIDGET_COCOA
++#ifdef XP_MACOSX
+         ".atloc",     // Can point to other files.
+         ".command",   // Mac script
+         ".fileloc",   // File location files can be used to point to other
+@@ -2055,7 +2055,7 @@ nsLocalFile::IsExecutable(bool* aResult) {
+     }
+   }
+ 
+-#ifdef MOZ_WIDGET_COCOA
++#ifdef XP_MACOSX
+   // Certain Mac applications, such as Classic applications, which
+   // run under Rosetta, might not have the +x mode bit but are still
+   // considered to be executable by Launch Services (bug 646748).
+@@ -2588,7 +2588,7 @@ nsresult NS_NewLocalFile(const nsAString& aPath, nsIFile** aResult) {
+ 
+ // nsILocalFileMac
+ 
+-#ifdef MOZ_WIDGET_COCOA
++#ifdef XP_MACOSX
+ 
+ NS_IMETHODIMP
+ nsLocalFile::HasXAttr(const nsACString& aAttrName, bool* aHasAttr) {
+diff --git a/xpcom/io/nsLocalFileUnix.h b/xpcom/io/nsLocalFileUnix.h
+index bbd68e69a0..51d0666ba2 100644
+--- a/xpcom/io/nsLocalFileUnix.h
++++ b/xpcom/io/nsLocalFileUnix.h
+@@ -13,7 +13,7 @@
+ 
+ #include "nsString.h"
+ #include "nscore.h"
+-#ifdef MOZ_WIDGET_COCOA
++#ifdef XP_MACOSX
+ #  include "nsILocalFileMac.h"
+ #else
+ #  include "nsIFile.h"
+@@ -36,7 +36,7 @@
+ #endif
+ 
+ class nsLocalFile final
+-#ifdef MOZ_WIDGET_COCOA
++#ifdef XP_MACOSX
+     : public nsILocalFileMac
+ #else
+     : public nsIFile
+@@ -52,7 +52,7 @@ class nsLocalFile final
+ 
+   NS_DECL_THREADSAFE_ISUPPORTS
+   NS_DECL_NSIFILE
+-#ifdef MOZ_WIDGET_COCOA
++#ifdef XP_MACOSX
+   NS_DECL_NSILOCALFILEMAC
+ #endif
+ 
+diff --git a/xpcom/threads/moz.build b/xpcom/threads/moz.build
+index b4ae88550b..86c4541481 100644
+--- a/xpcom/threads/moz.build
++++ b/xpcom/threads/moz.build
+@@ -93,7 +93,8 @@ SOURCES += [
+ 
+ if CONFIG["OS_ARCH"] == "WINNT":
+     SOURCES += ["TimerThreadMonitor_windows.cpp"]
+-elif CONFIG["MOZ_WIDGET_TOOLKIT"] == "cocoa":
++elif CONFIG["OS_TARGET"] == "Darwin":
++    # kqueue; the header selects it by XP_MACOSX, i.e. by OS.
+     SOURCES += ["TimerThreadMonitor_darwin.cpp"]
+ else:
+     SOURCES += ["TimerThreadMonitor_posix.cpp"]

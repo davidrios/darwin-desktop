@@ -1,0 +1,408 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: David Rios <david.rios.gomes@gmail.com>
+Date: Tue, 24 Nov 2026 14:57:54 -0300
+Subject: [PATCH] Startup: no NSApplication, Linux profile location, with the
+ GTK toolkit
+
+With the GTK toolkit on Darwin, Firefox is a Wayland client of the
+session's compositor: it must not become an AppKit application (that adds a
+Dock icon and a menu bar and competes with the compositor for the screen).
+
+toolkit/xre/nsAppRunner.cpp, nsEmbedFunctions.cpp, nsXREDirProvider.cpp:
+the AppKit application lifecycle moves from XP_MACOSX to MOZ_WIDGET_COCOA:
+InitializeMacApp, the application delegate and Apple Events, LaunchMacApp
+on restart (the generic exec path is used instead), the process type
+transform for headless runs, DisableAppNap, MacAutoreleasePool, the hidden
+window, ASWebAuthenticationSession, the Rosetta annotation, the Mac
+wording of the profile-in-use message, and the Cocoa nsAppShell workaround
+in XRE_RunAppShell.
+
+Kept as OS: Core Text font registration, the .app bundle layout (GRE dir in
+Contents/Resources), Mach task exchange in child processes, sandbox
+capability, native event processing choices, crash reporter hooks.
+
+Profile: GetUserDataDirectoryHome and AppendProfilePath take the Unix/GTK
+paths, so the profile is separate from a Mac Firefox's: ~/.mozilla/firefox
+if it exists, else $XDG_CONFIG_HOME/mozilla/firefox (~/.config/...), and the
+cache in $XDG_CACHE_HOME/mozilla/firefox, as on Linux.
+
+Also with the GTK toolkit: the Option-key-at-launch safe mode check (Carbon),
+InitializeMacApp in the lockstore primary password prompt, and
+ProcessUtils_mac (renames the process in Launch Services' application list)
+are Cocoa-only; the system extension directory takes the Unix path; the
+nsILocalFileMac include stays by OS.
+---
+ ipc/glue/moz.build                |  4 ++-
+ security/lockstore/ProfileKek.cpp |  4 +--
+ toolkit/xre/SafeMode.h            |  4 +--
+ toolkit/xre/nsAppRunner.cpp       | 48 ++++++++++++++++---------------
+ toolkit/xre/nsEmbedFunctions.cpp  |  8 +++---
+ toolkit/xre/nsXREDirProvider.cpp  | 10 +++----
+ 6 files changed, 41 insertions(+), 37 deletions(-)
+
+diff --git a/ipc/glue/moz.build b/ipc/glue/moz.build
+index af0c4864fa..64203448cd 100644
+--- a/ipc/glue/moz.build
++++ b/ipc/glue/moz.build
+@@ -135,7 +135,9 @@ elif CONFIG["OS_ARCH"] in ("DragonFly", "FreeBSD", "NetBSD", "OpenBSD"):
+     EXPORTS.mozilla.ipc += [
+         "SetProcessTitle.h",
+     ]
+-elif CONFIG["TARGET_OS"] == "OSX":
++elif CONFIG["TARGET_OS"] == "OSX" and CONFIG["MOZ_WIDGET_TOOLKIT"] == "cocoa":
++    # Renames the process in Launch Services' application list (Activity
++    # Monitor, Dock); the GTK toolkit on Darwin isn't an AppKit app.
+     UNIFIED_SOURCES += ["ProcessUtils_mac.mm"]
+ else:
+     UNIFIED_SOURCES += [
+diff --git a/security/lockstore/ProfileKek.cpp b/security/lockstore/ProfileKek.cpp
+index 05162390a1..ee793f141c 100644
+--- a/security/lockstore/ProfileKek.cpp
++++ b/security/lockstore/ProfileKek.cpp
+@@ -21,7 +21,7 @@
+ #include "nsTArray.h"
+ #include "nsThreadUtils.h"
+ 
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+ #  include "MacApplicationDelegate.h"
+ #endif
+ 
+@@ -197,7 +197,7 @@ static bool SyncLockstoreWithPrimaryPassword() {
+     return syncIsSkippable;
+   }
+ 
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+   // This runs before XRE_mainRun initializes the Cocoa app for the first
+   // window. Calling InitializeMacApp more than once does nothing.
+   InitializeMacApp();
+diff --git a/toolkit/xre/SafeMode.h b/toolkit/xre/SafeMode.h
+index a1cfa3ba3a..12df785124 100644
+--- a/toolkit/xre/SafeMode.h
++++ b/toolkit/xre/SafeMode.h
+@@ -66,13 +66,13 @@ inline Maybe<bool> IsSafeModeRequested(
+   }
+ #endif  // defined(XP_WIN)
+ 
+-#if defined(XP_MACOSX)
++#if defined(MOZ_WIDGET_COCOA)
+   if (!(aFlags & SafeModeFlag::NoKeyPressCheck) &&
+       (GetCurrentEventKeyModifiers() & optionKey) &&
+       !EnvHasValue("MOZ_DISABLE_SAFE_MODE_KEY")) {
+     result = true;
+   }
+-#endif  // defined(XP_MACOSX)
++#endif  // defined(MOZ_WIDGET_COCOA)
+ 
+   // The Safe Mode Policy should not be enforced for the env var case
+   // (used by updater and crash-recovery).
+diff --git a/toolkit/xre/nsAppRunner.cpp b/toolkit/xre/nsAppRunner.cpp
+index 6c033f07fc..e214e7070b 100644
+--- a/toolkit/xre/nsAppRunner.cpp
++++ b/toolkit/xre/nsAppRunner.cpp
+@@ -54,7 +54,7 @@
+ #endif
+ #include "ProfileReset.h"
+ 
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+ #  include "nsVersionComparator.h"
+ #  include "nsCocoaFeatures.h"
+ #  include "mozilla/glean/WidgetCocoaMetrics.h"
+@@ -206,6 +206,8 @@
+ 
+ #ifdef XP_MACOSX
+ #  include "nsILocalFileMac.h"
++#endif
++#ifdef MOZ_WIDGET_COCOA
+ #  include "nsCommandLineServiceMac.h"
+ #endif
+ 
+@@ -218,7 +220,7 @@
+ #  include <malloc.h>
+ #endif
+ 
+-#if defined(XP_MACOSX)
++#if defined(MOZ_WIDGET_COCOA)
+ #  include <Carbon/Carbon.h>
+ #  include <IOKit/IOKitLib.h>
+ #endif
+@@ -2066,7 +2068,7 @@ ScopedXPCOMStartup::~ScopedXPCOMStartup() {
+   NS_IF_RELEASE(gNativeAppSupport);
+ 
+   if (mServiceManager) {
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+     // On OS X, we need a pool to catch cocoa objects that are autoreleased
+     // during teardown.
+     mozilla::MacAutoreleasePool pool;
+@@ -2701,7 +2703,7 @@ nsresult LaunchChild(bool aBlankCommandLine, bool aTryExec) {
+ #endif  // defined(MOZ_LAUNCHER_PROCESS)
+ 
+ #if !defined(MOZ_WIDGET_ANDROID)  // Android has separate restart code.
+-#  if defined(XP_MACOSX)
++#  if defined(MOZ_WIDGET_COCOA)
+   InitializeMacApp();
+   CommandLineServiceMac::SetupMacCommandLine(gRestartArgc, gRestartArgv, true);
+   LaunchMacApp(gRestartArgc, gRestartArgv);
+@@ -2748,7 +2750,7 @@ nsresult LaunchChild(bool aBlankCommandLine, bool aTryExec) {
+   // exit status.
+ 
+ #    endif  // XP_WIN
+-#  endif    // XP_MACOSX
++#  endif    // MOZ_WIDGET_COCOA
+ #endif      // MOZ_WIDGET_ANDROID
+ 
+   return NS_ERROR_LAUNCHED_CHILD_PROCESS;
+@@ -2824,7 +2826,7 @@ static nsresult ProfileMissingDialog(nsINativeAppSupport* aNative) {
+   rv = xpcom.SetWindowCreator(aNative);
+   NS_ENSURE_SUCCESS(rv, NS_ERROR_FAILURE);
+ 
+-#  ifdef XP_MACOSX
++#  ifdef MOZ_WIDGET_COCOA
+   InitializeMacApp();
+ #  endif
+ 
+@@ -2896,7 +2898,7 @@ static nsresult ProfileEncryptionMismatchDialog(const char* aMsgKey,
+   rv = xpcom.SetWindowCreator(aNative);
+   NS_ENSURE_SUCCESS(rv, NS_ERROR_FAILURE);
+ 
+-#  ifdef XP_MACOSX
++#  ifdef MOZ_WIDGET_COCOA
+   InitializeMacApp();
+ #  endif
+ 
+@@ -2962,7 +2964,7 @@ static ReturnAbortOnError ProfileLockedDialog(
+   rv = xpcom.SetWindowCreator(aNative);
+   NS_ENSURE_SUCCESS(rv, NS_ERROR_FAILURE);
+ 
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+   InitializeMacApp();
+ #endif
+ 
+@@ -2980,7 +2982,7 @@ static ReturnAbortOnError ProfileLockedDialog(
+     AutoTArray<nsString, 3> params = {appName, appName, appName};
+ 
+     nsAutoString killMessage;
+-#ifndef XP_MACOSX
++#ifndef MOZ_WIDGET_COCOA
+     rv = sb->FormatStringFromName(
+         aUnlocker ? "restartMessageUnlocker" : "restartMessageNoUnlocker2",
+         params, killMessage);
+@@ -3076,7 +3078,7 @@ static ReturnAbortOnError ShowProfileDialog(
+     rv = xpcom.SetWindowCreator(aNative);
+     NS_ENSURE_SUCCESS(rv, NS_ERROR_FAILURE);
+ 
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+     InitializeMacApp();
+     CommandLineServiceMac::SetupMacCommandLine(gRestartArgc, gRestartArgv,
+                                                true);
+@@ -3205,7 +3207,7 @@ static ReturnAbortOnError ShowProfileSelector(
+ // hands an ASWebAuthenticationSession request to the process it launched rather
+ // than to the relaunched one, so showing a dialog would drop the request.
+ static bool ShouldSkipProfileDialogForWebAuth() {
+-#if defined(XP_MACOSX)
++#if defined(MOZ_WIDGET_COCOA)
+   return WasLaunchedByAuthenticationServices();
+ #else
+   return false;
+@@ -3888,7 +3890,7 @@ static ReturnAbortOnError HandleDetectedDowngrade(
+     rv = xpcom.SetWindowCreator(aNative);
+     NS_ENSURE_SUCCESS(rv, rv);
+ 
+-#  ifdef XP_MACOSX
++#  ifdef MOZ_WIDGET_COCOA
+     InitializeMacApp();
+ #  endif
+ 
+@@ -4691,7 +4693,7 @@ int XREMain::XRE_mainInit(bool* aExitFlag) {
+     return 1;
+   }
+ 
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+   mozilla::MacAutoreleasePool pool;
+ 
+   RegisterEarlyUserDefaults();
+@@ -4758,7 +4760,7 @@ int XREMain::XRE_mainInit(bool* aExitFlag) {
+     return 1;
+ #endif
+ 
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+     // To avoid taking focus when running in headless mode immediately
+     // transition Firefox to a background application.
+     ProcessSerialNumber psn = {0, kCurrentProcess};
+@@ -5024,7 +5026,7 @@ int XREMain::XRE_mainInit(bool* aExitFlag) {
+   }
+ #endif
+ 
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+   // Set up ability to respond to system (Apple) events. This must occur before
+   // ProcessUpdates to ensure that links clicked in external applications aren't
+   // lost when updates are pending.
+@@ -5390,7 +5392,7 @@ int XREMain::XRE_mainStartup(bool* aExitFlag) {
+   if (!aExitFlag) return 1;
+   *aExitFlag = false;
+ 
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+   mozilla::MacAutoreleasePool pool;
+ #endif
+ 
+@@ -6045,7 +6047,7 @@ int XREMain::XRE_mainStartup(bool* aExitFlag) {
+   // the command line regardless of whether this is a downgrade or not.
+   if (!CheckArg("allow-downgrade") && compatResult.isDowngrade &&
+       !EnvHasValue("MOZ_ALLOW_DOWNGRADE")) {
+-#  ifdef XP_MACOSX
++#  ifdef MOZ_WIDGET_COCOA
+     InitializeMacApp();
+ #  endif
+     nsCOMPtr profD = mProfD;
+@@ -6099,7 +6101,7 @@ int XREMain::XRE_mainStartup(bool* aExitFlag) {
+       CrashReporter::Annotation::StartupCacheValid,
+       cachesOK && compatResult.isCompatible);
+ 
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+   static bool status = nsCocoaFeatures::ProcessIsRosettaTranslated();
+   CrashReporter::RecordAnnotationBool(CrashReporter::Annotation::RosettaStatus,
+                                       status);
+@@ -6274,7 +6276,7 @@ nsresult XREMain::XRE_mainRun() {
+   nsCOMPtr<nsICommandLineRunner> cmdLine;
+ 
+   {
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+     // In this scope, create an autorelease pool that will leave scope with
+     // it just before entering our event loop.
+     mozilla::MacAutoreleasePool pool;
+@@ -6429,7 +6431,7 @@ nsresult XREMain::XRE_mainRun() {
+               aKey = MOZ_APP_NAME;
+             }
+           }
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+           // Necessary for migration wizard to be accessible.
+           InitializeMacApp();
+ #endif
+@@ -6581,7 +6583,7 @@ nsresult XREMain::XRE_mainRun() {
+     SaveToEnv("XRE_RESTARTED_BY_PROFILE_MANAGER=");
+ 
+     if (!AppShutdown::IsInOrBeyond(ShutdownPhase::AppShutdownConfirmed)) {
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+       bool isBackgroundTaskMode = false;
+ #  ifdef MOZ_BACKGROUNDTASKS
+       isBackgroundTaskMode = BackgroundTasks::IsBackgroundTaskMode();
+@@ -6639,7 +6641,7 @@ nsresult XREMain::XRE_mainRun() {
+       nsAppShell::InitSessionRestore();
+ #endif
+ 
+-#ifdef XP_MACOSX
++#ifdef MOZ_WIDGET_COCOA
+       InitializeMacApp();
+ 
+       // we re-initialize the command-line service and do appleevents munging
+@@ -6665,7 +6667,7 @@ nsresult XREMain::XRE_mainRun() {
+ #  endif
+ #endif
+ 
+-#if defined(XP_MACOSX)
++#if defined(MOZ_WIDGET_COCOA)
+       RegisterASWebAuthSessionObservers();
+ #endif
+ 
+diff --git a/toolkit/xre/nsEmbedFunctions.cpp b/toolkit/xre/nsEmbedFunctions.cpp
+index d50aedb794..1d9d46515c 100644
+--- a/toolkit/xre/nsEmbedFunctions.cpp
++++ b/toolkit/xre/nsEmbedFunctions.cpp
+@@ -592,7 +592,7 @@ nsISerialEventTarget* XRE_GetAsyncIOEventTarget() {
+ nsresult XRE_RunAppShell() {
+   nsCOMPtr<nsIAppShell> appShell(do_GetService(kAppShellCID));
+   NS_ENSURE_TRUE(appShell, NS_ERROR_FAILURE);
+-#if defined(XP_MACOSX)
++#if defined(MOZ_WIDGET_COCOA)
+   if (XRE_UseNativeEventProcessing()) {
+     // In content processes that want XPCOM (and hence want
+     // AppShell), we usually run our hybrid event loop through
+@@ -632,7 +632,7 @@ nsresult XRE_RunAppShell() {
+ 
+     loop->SetNestableTasksAllowed(couldNest);
+   }
+-#endif  // XP_MACOSX
++#endif  // MOZ_WIDGET_COCOA
+   return appShell->Run();
+ }
+ 
+@@ -651,7 +651,7 @@ void XRE_ShutdownChildProcess() {
+   //  (5) exit()
+   MessageLoop::current()->Quit();
+ 
+-#if defined(XP_MACOSX)
++#if defined(MOZ_WIDGET_COCOA)
+   nsCOMPtr<nsIAppShell> appShell(do_GetService(kAppShellCID));
+   if (appShell) {
+     // On Mac, we might be only above nsAppShell::Run(), not
+@@ -660,7 +660,7 @@ void XRE_ShutdownChildProcess() {
+     // above MessagePump::Run(), this Exit() is just superfluous.
+     appShell->Exit();
+   }
+-#endif  // XP_MACOSX
++#endif  // MOZ_WIDGET_COCOA
+ }
+ 
+ namespace {
+diff --git a/toolkit/xre/nsXREDirProvider.cpp b/toolkit/xre/nsXREDirProvider.cpp
+index b345b1b812..92c272c8cb 100644
+--- a/toolkit/xre/nsXREDirProvider.cpp
++++ b/toolkit/xre/nsXREDirProvider.cpp
+@@ -60,7 +60,7 @@
+ #include "nsPrintfCString.h"
+ 
+ #ifdef MOZ_THUNDERBIRD
+-#  ifdef XP_MACOSX
++#  ifdef MOZ_WIDGET_COCOA
+ #    include "MacApplicationDelegate.h"
+ #  endif
+ #  include "ScopedNSSTypes.h"
+@@ -337,7 +337,7 @@ nsresult nsXREDirProvider::GetBackgroundTasksProfilesRootDir(
+ static nsresult GetSystemParentDirectory(nsIFile** aFile) {
+   nsresult rv;
+   nsCOMPtr<nsIFile> localDir;
+-#  if defined(XP_MACOSX)
++#  if defined(MOZ_WIDGET_COCOA)
+   rv = GetOSXFolderType(kOnSystemDisk, kApplicationSupportFolderType,
+                         getter_AddRefs(localDir));
+   if (NS_SUCCEEDED(rv)) {
+@@ -680,7 +680,7 @@ nsXREDirProvider::DoStartup() {
+     if (!bgtaskMode &&
+         mozilla::Preferences::GetBool(
+             "security.prompt_for_master_password_on_startup", false)) {
+-#  ifdef XP_MACOSX
++#  ifdef MOZ_WIDGET_COCOA
+       // Ensure the application is initialized before the prompt is triggered.
+       // Note: calling InitializeMacApp more than once does nothing.
+       InitializeMacApp();
+@@ -1136,7 +1136,7 @@ nsresult nsXREDirProvider::GetUserDataDirectoryHome(nsIFile** aFile,
+     return gDataDirHome->Clone(aFile);
+   }
+ 
+-#if defined(XP_MACOSX)
++#if defined(MOZ_WIDGET_COCOA)
+   FSRef fsRef;
+   OSType folderType;
+   if (aLocal) {
+@@ -1600,7 +1600,7 @@ nsresult nsXREDirProvider::AppendProfilePath(nsIFile* aFile, bool aLocal) {
+ 
+   nsresult rv = NS_OK;
+ 
+-#if defined(XP_MACOSX)
++#if defined(MOZ_WIDGET_COCOA)
+   if (!profile.IsEmpty()) {
+     rv = AppendProfileString(aFile, profile.get());
+   } else {

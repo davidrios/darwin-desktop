@@ -1,0 +1,609 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: David Rios <david.rios.gomes@gmail.com>
+Date: Tue, 24 Nov 2026 14:53:36 -0300
+Subject: [PATCH] Fonts: keep Core Text for page content with the GTK toolkit
+ on Darwin
+
+Owner's decision (docs/decisions.md, 2026-11-24): page fonts stay on the Mac
+path, so gfx/2d (ScaledFontMac, FontType::MAC) and WebRender's Rust
+NativeFontHandle are unchanged. GTK's own UI keeps fontconfig through pango.
+
+- gfx/thebes/moz.build: build CoreTextFontList, gfxMacFont,
+  gfxMacPlatformFontList, gfxPlatformMac (not
+  instantiated: it holds the fallback list and font registration) and
+  gfxQuartzSurface for gtk on Darwin.
+- gfx/2d/moz.build: the Mac font classes (ScaledFontMac, UnscaledFontMac,
+  NativeFontResourceMac) are built by OS; MacIOSurface stays with the Cocoa
+  toolkit (see the Surfaces patch).
+- The fontconfig font stack isn't built on Darwin: gfxFcPlatformFontList and
+  ScaledFontFontconfig (whose WebRender options are the Linux ones, which
+  the macOS Rust build doesn't have), and Factory's fontconfig entry point.
+  The shared font list's bitmap-size field, the synthetic oblique skew and
+  DrawTargetSkia's FreeType gamma follow the font backend, not the toolkit.
+- Skia's Core Text ports (SkTypeface_mac_ct, SkFontMgr_mac_ct, used by
+  ScaledFontMac) are built on Darwin; Skia's GTK FreeType/cairo ports aren't.
+- cairo's Quartz backend is built on Darwin (CoreGraphics, no AppKit):
+  ScaledFontMac hands Core Text fonts to cairo (printing) through
+  cairo_quartz_font_face_create_for_cgfont, which needs the Quartz surfaces.
+- gfxMacPlatformFontList uses MacAutoreleasePool when nsCocoaUtils (Cocoa)
+  isn't there.
+- gfxPlatformGtk under XP_DARWIN: creates the Mac font list, reads the
+  system font list from it, uses the Mac fallback fonts and variation font
+  check, has no fontconfig substitutions to clear (its fontconfig code is
+  compiled out), and respects
+  -moz-osx-font-smoothing as gfxPlatformMac does.
+- gfxPlatformMac: the fallback list is a static (GetMacCommonFallbackFonts)
+  and the anti-aliasing threshold can be read without an instance;
+  gfxMacPlatformFontList is chosen by XP_MACOSX, not by toolkit.
+- gfxMacFont: read that threshold without static_cast'ing gfxPlatformGtk
+  to gfxPlatformMac (that read garbage, silently).
+---
+ gfx/2d/2D.h                          |  2 +-
+ gfx/2d/DrawTargetSkia.cpp            |  4 +++-
+ gfx/2d/Factory.cpp                   |  6 ++++--
+ gfx/2d/moz.build                     | 12 +++++++++--
+ gfx/cairo/cairo/src/cairo-features.h |  4 +++-
+ gfx/cairo/cairo/src/moz.build        |  2 +-
+ gfx/ipc/GPUParent.cpp                |  2 ++
+ gfx/skia/moz.build                   |  4 ++--
+ gfx/thebes/SharedFontList.cpp        | 14 ++++++-------
+ gfx/thebes/SharedFontList.h          |  6 +++---
+ gfx/thebes/gfxFont.h                 |  2 +-
+ gfx/thebes/gfxMacFont.cpp            |  8 +++++++-
+ gfx/thebes/gfxMacPlatformFontList.h  |  1 +
+ gfx/thebes/gfxMacPlatformFontList.mm |  8 +++++++-
+ gfx/thebes/gfxPlatform.cpp           |  3 ++-
+ gfx/thebes/gfxPlatformGtk.cpp        | 30 +++++++++++++++++++++++++++-
+ gfx/thebes/gfxPlatformGtk.h          |  7 +++++++
+ gfx/thebes/gfxPlatformMac.cpp        | 15 +++++++++++++-
+ gfx/thebes/gfxPlatformMac.h          | 10 ++++++++++
+ gfx/thebes/moz.build                 | 30 +++++++++++++++++++++++++++-
+ 20 files changed, 143 insertions(+), 27 deletions(-)
+
+diff --git a/gfx/2d/2D.h b/gfx/2d/2D.h
+index 8bf0728d6c..808ebf5991 100644
+--- a/gfx/2d/2D.h
++++ b/gfx/2d/2D.h
+@@ -2298,7 +2298,7 @@ class GFX2D_API Factory {
+       bool aHasColorGlyphs = false);
+ #endif
+ 
+-#ifdef MOZ_WIDGET_GTK
++#if defined(MOZ_WIDGET_GTK) && !defined(XP_DARWIN)
+   static already_AddRefed<ScaledFont> CreateScaledFontForFontconfigFont(
+       const RefPtr<UnscaledFont>& aUnscaledFont, Float aSize,
+       RefPtr<SharedFTFace> aFace, FcPattern* aPattern);
+diff --git a/gfx/2d/DrawTargetSkia.cpp b/gfx/2d/DrawTargetSkia.cpp
+index 44a34ecd0c..94fcdde782 100644
+--- a/gfx/2d/DrawTargetSkia.cpp
++++ b/gfx/2d/DrawTargetSkia.cpp
+@@ -1947,7 +1947,9 @@ static SkSurfaceProps GetSkSurfaceProps() {
+   SkScalar gamma = SK_Scalar1;
+ #endif
+ 
+-#if defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_ANDROID)
++// FreeType's gamma; Core Text glyphs (Darwin) keep the sRGB default above.
++#if (defined(MOZ_WIDGET_GTK) && !defined(XP_DARWIN)) || \
++    defined(MOZ_WIDGET_ANDROID)
+   int32_t gammaVal = StaticPrefs::gfx_font_rendering_freetype_gamma();
+   int32_t contrastVal =
+       StaticPrefs::gfx_font_rendering_freetype_enhanced_contrast();
+diff --git a/gfx/2d/Factory.cpp b/gfx/2d/Factory.cpp
+index 3e2e95a045..8c5e23ee78 100644
+--- a/gfx/2d/Factory.cpp
++++ b/gfx/2d/Factory.cpp
+@@ -25,7 +25,9 @@
+ 
+ #ifdef MOZ_WIDGET_GTK
+ #  include "NativeFontResourceFreeType.h"
+-#  include "ScaledFontFontconfig.h"
++#  ifndef XP_DARWIN
++#    include "ScaledFontFontconfig.h"
++#  endif
+ #  include "UnscaledFontFreeType.h"
+ #endif
+ 
+@@ -470,7 +472,7 @@ already_AddRefed<ScaledFont> Factory::CreateScaledFontForMacFont(
+ }
+ #endif
+ 
+-#ifdef MOZ_WIDGET_GTK
++#if defined(MOZ_WIDGET_GTK) && !defined(XP_DARWIN)
+ already_AddRefed<ScaledFont> Factory::CreateScaledFontForFontconfigFont(
+     const RefPtr<UnscaledFont>& aUnscaledFont, Float aSize,
+     RefPtr<SharedFTFace> aFace, FcPattern* aPattern) {
+diff --git a/gfx/2d/moz.build b/gfx/2d/moz.build
+index 058076fbf8..fc43167d9b 100644
+--- a/gfx/2d/moz.build
++++ b/gfx/2d/moz.build
+@@ -64,12 +64,19 @@ EXPORTS.mozilla.gfx += [
+ if CONFIG["MOZ_WIDGET_TOOLKIT"] in ("cocoa", "uikit"):
+     EXPORTS.mozilla.gfx += [
+         "MacIOSurface.h",
++    ]
++    UNIFIED_SOURCES += [
++        "MacIOSurface.cpp",
++    ]
++# Core Text fonts are built by OS: page fonts stay on Core Text with the GTK
++# toolkit on Darwin (docs/firefox-port.md, "Fonts").
++if CONFIG["OS_ARCH"] == "Darwin":
++    EXPORTS.mozilla.gfx += [
+         "ScaledFontBase.h",
+         "ScaledFontMac.h",
+         "UnscaledFontMac.h",
+     ]
+     UNIFIED_SOURCES += [
+-        "MacIOSurface.cpp",
+         "NativeFontResourceMac.cpp",
+         "ScaledFontMac.cpp",
+     ]
+@@ -109,7 +116,8 @@ if CONFIG["MOZ_WIDGET_TOOLKIT"] in ("android", "gtk"):
+         "NativeFontResourceFreeType.h",
+     ]
+ 
+-if CONFIG["MOZ_WIDGET_TOOLKIT"] == "gtk":
++# Not on Darwin: page fonts are Core Text there (ScaledFontMac).
++if CONFIG["MOZ_WIDGET_TOOLKIT"] == "gtk" and CONFIG["OS_ARCH"] != "Darwin":
+     SOURCES += [
+         "ScaledFontFontconfig.cpp",
+     ]
+diff --git a/gfx/cairo/cairo/src/cairo-features.h b/gfx/cairo/cairo/src/cairo-features.h
+index 4262816f98..14368dc40f 100644
+--- a/gfx/cairo/cairo/src/cairo-features.h
++++ b/gfx/cairo/cairo/src/cairo-features.h
+@@ -63,7 +63,9 @@
+ #define CAIRO_HAS_XLIB_SURFACE 1
+ #endif
+ 
+-#if defined(MOZ_WIDGET_COCOA) || defined(MOZ_WIDGET_UIKIT)
++/* Also with the GTK toolkit on Darwin: Core Text page fonts reach cairo
++   (printing) through the Quartz font backend, which needs the surfaces. */
++#if defined(MOZ_WIDGET_COCOA) || defined(MOZ_WIDGET_UIKIT) || defined(XP_DARWIN)
+ #define CAIRO_HAS_QUARTZ_SURFACE 1
+ #define CAIRO_HAS_QUARTZ_IMAGE_SURFACE 1
+ #define CAIRO_HAS_QUARTZ_FONT 1
+diff --git a/gfx/cairo/cairo/src/moz.build b/gfx/cairo/cairo/src/moz.build
+index 8e3722ad22..9d424adeb3 100644
+--- a/gfx/cairo/cairo/src/moz.build
++++ b/gfx/cairo/cairo/src/moz.build
+@@ -50,7 +50,7 @@ if CONFIG['MOZ_WIDGET_TOOLKIT'] == 'windows':
+     ]
+     DEFINES['DISABLE_SOME_FLOATING_POINT'] = True
+     DEFINES['CAIRO_WIN32_STATIC_BUILD'] = True
+-elif CONFIG['MOZ_WIDGET_TOOLKIT'] in {'cocoa', 'uikit'}:
++elif CONFIG['MOZ_WIDGET_TOOLKIT'] in {'cocoa', 'uikit'} or CONFIG['OS_ARCH'] == 'Darwin':
+     EXPORTS.cairo += [
+         'cairo-quartz-image.h',
+         'cairo-quartz.h',
+diff --git a/gfx/ipc/GPUParent.cpp b/gfx/ipc/GPUParent.cpp
+index 992d5cef77..90be80efb1 100644
+--- a/gfx/ipc/GPUParent.cpp
++++ b/gfx/ipc/GPUParent.cpp
+@@ -386,7 +386,9 @@ mozilla::ipc::IPCResult GPUParent::RecvInit(
+ 
+   // true to match gfxPlatform::FontHintingEnabled(). We must hardcode
+   // this value because we do not have a gfxPlatform instance.
++#  ifndef XP_DARWIN
+   SkInitCairoFT(true);
++#  endif
+ 
+   // Ensure that GfxInfo::Init is called on the main thread.
+   nsCOMPtr<nsIGfxInfo> gfxInfo = components::GfxInfo::Service();
+diff --git a/gfx/skia/moz.build b/gfx/skia/moz.build
+index 5dacf12c57..224842ba3f 100644
+--- a/gfx/skia/moz.build
++++ b/gfx/skia/moz.build
+@@ -548,7 +548,7 @@ if CONFIG['MOZ_WIDGET_TOOLKIT'] == 'android':
+         'skia/src/ports/SkFontHost_cairo.cpp',
+         'skia/src/ports/SkFontHost_FreeType_common.cpp',
+     ]
+-if CONFIG['MOZ_WIDGET_TOOLKIT'] in ('cocoa', 'uikit'):
++if CONFIG['MOZ_WIDGET_TOOLKIT'] in ('cocoa', 'uikit') or CONFIG['OS_ARCH'] == 'Darwin':
+     UNIFIED_SOURCES += [
+         'skia/src/ports/SkFontMgr_mac_ct.cpp',
+         'skia/src/ports/SkLog_stdio.cpp',
+@@ -558,7 +558,7 @@ if CONFIG['MOZ_WIDGET_TOOLKIT'] in ('cocoa', 'uikit'):
+     SOURCES += [
+         'skia/src/ports/SkTypeface_mac_ct.cpp',
+     ]
+-if CONFIG['MOZ_WIDGET_TOOLKIT'] == 'gtk':
++if CONFIG['MOZ_WIDGET_TOOLKIT'] == 'gtk' and CONFIG['OS_ARCH'] != 'Darwin':
+     UNIFIED_SOURCES += [
+         'skia/src/ports/SkLog_stdio.cpp',
+         'skia/src/ports/SkOSFile_posix.cpp',
+diff --git a/gfx/thebes/SharedFontList.cpp b/gfx/thebes/SharedFontList.cpp
+index 66de7a385f..d885945db6 100644
+--- a/gfx/thebes/SharedFontList.cpp
++++ b/gfx/thebes/SharedFontList.cpp
+@@ -317,7 +317,7 @@ bool Family::FindAllFacesForStyleInternal(FontList* aList,
+     auto* face = facePtrs[0].ToPtr<Face>(aList);
+     if (face && face->HasValidDescriptor()) {
+       aFaceList.AppendElement(face);
+-#ifdef MOZ_WIDGET_GTK
++#if defined(MOZ_WIDGET_GTK) && !defined(XP_DARWIN)
+       if (face->mSize) {
+         return true;
+       }
+@@ -348,7 +348,7 @@ bool Family::FindAllFacesForStyleInternal(FontList* aList,
+     auto* face = facePtrs[faceIndex].ToPtr<Face>(aList);
+     if (face && face->HasValidDescriptor()) {
+       aFaceList.AppendElement(face);
+-#ifdef MOZ_WIDGET_GTK
++#if defined(MOZ_WIDGET_GTK) && !defined(XP_DARWIN)
+       if (face->mSize) {
+         return true;
+       }
+@@ -373,7 +373,7 @@ bool Family::FindAllFacesForStyleInternal(FontList* aList,
+       face = facePtrs[order[trial]].ToPtr<Face>(aList);
+       if (face && face->HasValidDescriptor()) {
+         aFaceList.AppendElement(face);
+-#ifdef MOZ_WIDGET_GTK
++#if defined(MOZ_WIDGET_GTK) && !defined(XP_DARWIN)
+         if (face->mSize) {
+           return true;
+         }
+@@ -418,7 +418,7 @@ bool Family::FindAllFacesForStyleInternal(FontList* aList,
+       } else if (distance == minDistance) {
+         if (matched) {
+           aFaceList.AppendElement(matched);
+-#ifdef MOZ_WIDGET_GTK
++#if defined(MOZ_WIDGET_GTK) && !defined(XP_DARWIN)
+           if (matched->mSize) {
+             anyNonScalable = true;
+           }
+@@ -432,7 +432,7 @@ bool Family::FindAllFacesForStyleInternal(FontList* aList,
+   MOZ_ASSERT(matched, "didn't match a font within a family");
+   if (matched) {
+     aFaceList.AppendElement(matched);
+-#ifdef MOZ_WIDGET_GTK
++#if defined(MOZ_WIDGET_GTK) && !defined(XP_DARWIN)
+     if (matched->mSize) {
+       anyNonScalable = true;
+     }
+@@ -445,14 +445,14 @@ bool Family::FindAllFacesForStyleInternal(FontList* aList,
+ void Family::FindAllFacesForStyle(FontList* aList, const gfxFontStyle& aStyle,
+                                   nsTArray<Face*>& aFaceList,
+                                   bool aIgnoreSizeTolerance) const {
+-#ifdef MOZ_WIDGET_GTK
++#if defined(MOZ_WIDGET_GTK) && !defined(XP_DARWIN)
+   bool anyNonScalable =
+ #else
+   (void)
+ #endif
+       FindAllFacesForStyleInternal(aList, aStyle, aFaceList);
+ 
+-#ifdef MOZ_WIDGET_GTK
++#if defined(MOZ_WIDGET_GTK) && !defined(XP_DARWIN)
+   // aFaceList now contains whatever faces are the best style match for
+   // the requested style. If specifically-sized bitmap faces are supported,
+   // we need to additionally filter the list to choose the appropriate size.
+diff --git a/gfx/thebes/SharedFontList.h b/gfx/thebes/SharedFontList.h
+index 111c61f8de..96f138c69f 100644
+--- a/gfx/thebes/SharedFontList.h
++++ b/gfx/thebes/SharedFontList.h
+@@ -167,7 +167,7 @@ struct Face {
+     nsCString mDescriptor;  // descriptor that can be used to instantiate a
+                             // platform font reference
+     uint16_t mIndex;        // an index used with descriptor (on some platforms)
+-#ifdef MOZ_WIDGET_GTK
++#if defined(MOZ_WIDGET_GTK) && !defined(XP_DARWIN)
+     uint16_t mSize;  // pixel size if bitmap; zero indicates scalable
+ #endif
+     bool mFixedPitch;                  // is the face fixed-pitch (monospaced)?
+@@ -182,7 +182,7 @@ struct Face {
+   Face(FontList* aList, const InitData& aData)
+       : mDescriptor(aList, aData.mDescriptor),
+         mIndex(aData.mIndex),
+-#ifdef MOZ_WIDGET_GTK
++#if defined(MOZ_WIDGET_GTK) && !defined(XP_DARWIN)
+         mSize(aData.mSize),
+ #endif
+         mFixedPitch(aData.mFixedPitch),
+@@ -201,7 +201,7 @@ struct Face {
+ 
+   String mDescriptor;
+   uint16_t mIndex;
+-#ifdef MOZ_WIDGET_GTK
++#if defined(MOZ_WIDGET_GTK) && !defined(XP_DARWIN)
+   uint16_t mSize;
+ #endif
+   bool mFixedPitch;
+diff --git a/gfx/thebes/gfxFont.h b/gfx/thebes/gfxFont.h
+index aeeb4cc9b9..abc76a8ea4 100644
+--- a/gfx/thebes/gfxFont.h
++++ b/gfx/thebes/gfxFont.h
+@@ -83,7 +83,7 @@ typedef struct _cairo_scaled_font cairo_scaled_font_t;
+ // we use a platform-dependent value to harmonize with the platform's own APIs.
+ #ifdef XP_WIN
+ #  define OBLIQUE_SKEW_FACTOR 0.3f
+-#elif defined(MOZ_WIDGET_GTK)
++#elif defined(MOZ_WIDGET_GTK) && !defined(XP_DARWIN)
+ #  define OBLIQUE_SKEW_FACTOR 0.2f
+ #else
+ #  define OBLIQUE_SKEW_FACTOR 0.25f
+diff --git a/gfx/thebes/gfxMacFont.cpp b/gfx/thebes/gfxMacFont.cpp
+index 89fd207035..a1578d8ebb 100644
+--- a/gfx/thebes/gfxMacFont.cpp
++++ b/gfx/thebes/gfxMacFont.cpp
+@@ -333,7 +333,13 @@ bool gfxMacFont::InitMetricsFromPlatform() {
+ void gfxMacFont::FinishInitFontMetrics() {
+   // turn off font anti-aliasing based on user pref setting
+   if (mAdjustedSize <=
+-      (gfxFloat)gfxPlatformMac::GetPlatform()->GetAntiAliasingThreshold()) {
++      (gfxFloat)
++#ifdef MOZ_WIDGET_GTK
++          gfxPlatformMac::GetSharedAntiAliasingThreshold()
++#else
++          gfxPlatformMac::GetPlatform()->GetAntiAliasingThreshold()
++#endif
++  ) {
+     mAntialiasOption = kAntialiasNone;
+   } else if (mStyle.useGrayscaleAntialiasing) {
+     mAntialiasOption = kAntialiasGrayscale;
+diff --git a/gfx/thebes/gfxMacPlatformFontList.h b/gfx/thebes/gfxMacPlatformFontList.h
+index 3c069e32cf..bc435dd91c 100644
+--- a/gfx/thebes/gfxMacPlatformFontList.h
++++ b/gfx/thebes/gfxMacPlatformFontList.h
+@@ -29,6 +29,7 @@ class gfxMacPlatformFontList final : public CoreTextFontList {
+ 
+  private:
+   friend class gfxPlatformMac;
++  friend class gfxPlatformGtk;
+ 
+   gfxMacPlatformFontList();
+   virtual ~gfxMacPlatformFontList() = default;
+diff --git a/gfx/thebes/gfxMacPlatformFontList.mm b/gfx/thebes/gfxMacPlatformFontList.mm
+index 5d14695a53..726d8b4f35 100644
+--- a/gfx/thebes/gfxMacPlatformFontList.mm
++++ b/gfx/thebes/gfxMacPlatformFontList.mm
+@@ -22,7 +22,13 @@
+ #include "MainThreadUtils.h"
+ #include "nsAppDirectoryServiceDefs.h"
+ #include "nsCharTraits.h"
+-#include "nsCocoaUtils.h"
++#ifdef MOZ_WIDGET_COCOA
++#  include "nsCocoaUtils.h"
++#else
++// nsCocoaUtils (widget/cocoa) isn't built with the GTK toolkit.
++#  include "mozilla/MacAutoreleasePool.h"
++using nsAutoreleasePool = mozilla::MacAutoreleasePool;
++#endif
+ #include "nsComponentManagerUtils.h"
+ #include "nsDirectoryServiceDefs.h"
+ #include "nsDirectoryServiceUtils.h"
+diff --git a/gfx/thebes/gfxPlatform.cpp b/gfx/thebes/gfxPlatform.cpp
+index d77892c33a..e6f5ed4b8d 100644
+--- a/gfx/thebes/gfxPlatform.cpp
++++ b/gfx/thebes/gfxPlatform.cpp
+@@ -994,7 +994,8 @@ void gfxPlatform::Init() {
+   gPlatform->InitializeCMS();
+ 
+   SkGraphics::Init();
+-#ifdef MOZ_ENABLE_FREETYPE
++// Skia's FreeType port isn't built on Darwin (Core Text fonts).
++#if defined(MOZ_ENABLE_FREETYPE) && !defined(XP_DARWIN)
+   SkInitCairoFT(gPlatform->FontHintingEnabled());
+ #endif
+   gfxGradientCache::Init();
+diff --git a/gfx/thebes/gfxPlatformGtk.cpp b/gfx/thebes/gfxPlatformGtk.cpp
+index bce78bbddd..152acae255 100644
+--- a/gfx/thebes/gfxPlatformGtk.cpp
++++ b/gfx/thebes/gfxPlatformGtk.cpp
+@@ -20,7 +20,13 @@
+ #include "gfxConfig.h"
+ #include "gfxContext.h"
+ #include "gfxFT2FontBase.h"
+-#include "gfxFcPlatformFontList.h"
++#ifdef XP_DARWIN
++// Page fonts stay on Core Text on Darwin (docs/firefox-port.md, "Fonts").
++#  include "gfxMacPlatformFontList.h"
++#  include "gfxPlatformMac.h"
++#else
++#  include "gfxFcPlatformFontList.h"
++#endif
+ #include "gfxImageSurface.h"
+ #include "gfxTextRun.h"
+ #include "gfxUserFontSet.h"
+@@ -431,6 +437,10 @@ static const char kFontNotoSansSymbols2[] = "Noto Sans Symbols2";
+ void gfxPlatformGtk::GetCommonFallbackFonts(uint32_t aCh, Script aRunScript,
+                                             FontPresentation aPresentation,
+                                             nsTArray<const char*>& aFontList) {
++#ifdef XP_DARWIN
++  gfxPlatformMac::GetMacCommonFallbackFonts(aCh, aRunScript, aPresentation,
++                                            aFontList);
++#else
+   if (PrefersColor(aPresentation)) {
+     aFontList.AppendElement(kFontTwemojiMozilla);
+   }
+@@ -453,15 +463,24 @@ void gfxPlatformGtk::GetCommonFallbackFonts(uint32_t aCh, Script aRunScript,
+     aFontList.AppendElement(kFontWenQuanYiMicroHei);
+     aFontList.AppendElement(kFontNanumGothic);
+   }
++#endif
+ }
+ 
+ void gfxPlatformGtk::ReadSystemFontList(
+     mozilla::dom::SystemFontList* retValue) {
++#ifdef XP_DARWIN
++  gfxMacPlatformFontList::PlatformFontList()->ReadSystemFontList(retValue);
++#else
+   gfxFcPlatformFontList::PlatformFontList()->ReadSystemFontList(retValue);
++#endif
+ }
+ 
+ bool gfxPlatformGtk::CreatePlatformFontList() {
++#ifdef XP_DARWIN
++  return gfxPlatformFontList::Initialize(new gfxMacPlatformFontList);
++#else
+   return gfxPlatformFontList::Initialize(new gfxFcPlatformFontList);
++#endif
+ }
+ 
+ gfxImageFormat gfxPlatformGtk::GetOffscreenFormat() {
+@@ -475,6 +494,10 @@ gfxImageFormat gfxPlatformGtk::GetOffscreenFormat() {
+ }
+ 
+ void gfxPlatformGtk::FontsPrefsChanged(const char* aPref) {
++#ifdef XP_DARWIN
++  // Generic substitutions are fontconfig's; Core Text has nothing to clear.
++  gfxPlatform::FontsPrefsChanged(aPref);
++#else
+   // only checking for generic substitions, pass other changes up
+   if (strcmp(GFX_PREF_MAX_GENERIC_SUBSTITUTIONS, aPref) != 0) {
+     gfxPlatform::FontsPrefsChanged(aPref);
+@@ -484,6 +507,7 @@ void gfxPlatformGtk::FontsPrefsChanged(const char* aPref) {
+   gfxFcPlatformFontList* pfl = gfxFcPlatformFontList::PlatformFontList();
+   pfl->ClearGenericMappings();
+   FlushFontAndWordCaches();
++#endif
+ }
+ 
+ bool gfxPlatformGtk::AccelerateLayersByDefault() { return true; }
+@@ -637,12 +661,16 @@ nsTArray<uint8_t> gfxPlatformGtk::GetPlatformCMSOutputProfileData() {
+ #endif
+ 
+ bool gfxPlatformGtk::CheckVariationFontSupport() {
++#ifdef XP_DARWIN
++  return gfxPlatformMac::CheckVariationFontSupport();
++#else
+   // Although there was some variation/multiple-master support in FreeType
+   // in older versions, it seems too incomplete/unstable for us to use
+   // until at least 2.7.1.
+   FT_Int major, minor, patch;
+   FT_Library_Version(Factory::GetFTLibrary(), &major, &minor, &patch);
+   return major * 1000000 + minor * 1000 + patch >= 2007001;
++#endif
+ }
+ 
+ #ifdef MOZ_X11
+diff --git a/gfx/thebes/gfxPlatformGtk.h b/gfx/thebes/gfxPlatformGtk.h
+index f3a802d36a..c533c6b1d1 100644
+--- a/gfx/thebes/gfxPlatformGtk.h
++++ b/gfx/thebes/gfxPlatformGtk.h
+@@ -44,6 +44,13 @@ class gfxPlatformGtk final : public gfxPlatform {
+ 
+   bool SupportsApzWheelInput() const override { return true; }
+ 
++#ifdef XP_DARWIN
++  bool RespectsFontStyleSmoothing() const override {
++    // gfxMacFont respects the font smoothing hint.
++    return true;
++  }
++#endif
++
+   void FontsPrefsChanged(const char* aPref) override;
+ 
+   bool SupportsPluginDirectBitmapDrawing() override { return true; }
+diff --git a/gfx/thebes/gfxPlatformMac.cpp b/gfx/thebes/gfxPlatformMac.cpp
+index db2a475629..e7fc1466a2 100644
+--- a/gfx/thebes/gfxPlatformMac.cpp
++++ b/gfx/thebes/gfxPlatformMac.cpp
+@@ -46,7 +46,7 @@ using namespace mozilla::unicode;
+ 
+ using mozilla::dom::SystemFontList;
+ 
+-#ifdef MOZ_WIDGET_COCOA
++#ifdef XP_MACOSX
+ #  include "gfxMacPlatformFontList.h"
+ using PlatformFontListClass = gfxMacPlatformFontList;
+ #else
+@@ -144,6 +144,19 @@ already_AddRefed<gfxASurface> gfxPlatformMac::CreateOffscreenSurface(
+ void gfxPlatformMac::GetCommonFallbackFonts(uint32_t aCh, Script aRunScript,
+                                             FontPresentation aPresentation,
+                                             nsTArray<const char*>& aFontList) {
++  GetMacCommonFallbackFonts(aCh, aRunScript, aPresentation, aFontList);
++}
++
++/* static */
++uint32_t gfxPlatformMac::GetSharedAntiAliasingThreshold() {
++  static uint32_t sThreshold = ReadAntiAliasingThreshold();
++  return sThreshold;
++}
++
++/* static */
++void gfxPlatformMac::GetMacCommonFallbackFonts(
++    uint32_t aCh, Script aRunScript, FontPresentation aPresentation,
++    nsTArray<const char*>& aFontList) {
+   if (PrefersColor(aPresentation)) {
+     aFontList.AppendElement("Apple Color Emoji");
+   }
+diff --git a/gfx/thebes/gfxPlatformMac.h b/gfx/thebes/gfxPlatformMac.h
+index d479b5da49..9699c5acd6 100644
+--- a/gfx/thebes/gfxPlatformMac.h
++++ b/gfx/thebes/gfxPlatformMac.h
+@@ -52,6 +52,12 @@ class gfxPlatformMac : public gfxPlatform {
+                               FontPresentation aPresentation,
+                               nsTArray<const char*>& aFontList) override;
+ 
++  // The Mac fallback font list, shared with gfxPlatformGtk, which keeps the
++  // Core Text font backend on Darwin.
++  static void GetMacCommonFallbackFonts(uint32_t aCh, Script aRunScript,
++                                        FontPresentation aPresentation,
++                                        nsTArray<const char*>& aFontList);
++
+   // lookup the system font for a particular system font type and set
+   // the name and style characteristics
+   static void LookupSystemFont(mozilla::LookAndFeel::FontID aSystemFontID,
+@@ -78,6 +84,10 @@ class gfxPlatformMac : public gfxPlatform {
+   // lower threshold on font anti-aliasing
+   uint32_t GetAntiAliasingThreshold() { return mFontAntiAliasingThreshold; }
+ 
++  // The same threshold without a gfxPlatformMac instance (the GTK toolkit on
++  // Darwin uses gfxMacFont under gfxPlatformGtk). Read once.
++  static uint32_t GetSharedAntiAliasingThreshold();
++
+   static bool CheckVariationFontSupport();
+ 
+  protected:
+diff --git a/gfx/thebes/moz.build b/gfx/thebes/moz.build
+index 0ac665d6ca..a6d22fd9d1 100644
+--- a/gfx/thebes/moz.build
++++ b/gfx/thebes/moz.build
+@@ -126,11 +126,15 @@ elif CONFIG["MOZ_WIDGET_TOOLKIT"] == "gtk":
+         "gfxPlatformGtk.h",
+     ]
+     SOURCES += [
+-        "gfxFcPlatformFontList.cpp",
+         "gfxFT2FontBase.cpp",
+         "gfxFT2Utils.cpp",
+         "gfxPlatformGtk.cpp",
+     ]
++    # Not on Darwin, where gfxPlatformGtk uses the Core Text font list.
++    if CONFIG["OS_ARCH"] != "Darwin":
++        SOURCES += [
++            "gfxFcPlatformFontList.cpp",
++        ]
+ 
+     SOURCE_HEADERS += [
+         "gfxFcPlatformFontList.h",
+@@ -252,6 +256,30 @@ elif CONFIG["MOZ_WIDGET_TOOLKIT"] == "windows":
+         "DeviceManagerDx.cpp",
+     ]
+ 
++# The GTK toolkit on Darwin keeps Core Text for page fonts
++# (docs/firefox-port.md, "Fonts"): gfxPlatformGtk creates the Mac font list.
++if CONFIG["MOZ_WIDGET_TOOLKIT"] == "gtk" and CONFIG["OS_ARCH"] == "Darwin":
++    EXPORTS += [
++        "gfxMacUtils.h",
++        "gfxPlatformMac.h",
++        "gfxQuartzSurface.h",
++    ]
++    SOURCES += [
++        "CoreTextFontList.cpp",
++        "gfxMacFont.cpp",
++        "gfxMacUtils.cpp",
++        "gfxPlatformMac.cpp",
++        "gfxQuartzSurface.cpp",
++    ]
++    UNIFIED_SOURCES += [
++        "gfxMacPlatformFontList.mm",
++    ]
++    SOURCE_HEADERS += [
++        "CoreTextFontList.h",
++        "gfxMacFont.h",
++        "gfxMacPlatformFontList.h",
++    ]
++
+ # We use ICU for normalization functions:
+ USE_LIBS += [
+     "icu",

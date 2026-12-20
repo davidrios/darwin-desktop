@@ -16,6 +16,7 @@ There are two ways a queue gets applied:
 | `vte/` | VTE 0.84.1 (nixpkgs) | Nix, `nix/overlay.nix` |
 | `pulseaudio/` | PulseAudio 17.0 (nixpkgs) | Nix, `nix/overlay.nix` |
 | `dunst/` | dunst 1.13.2 (nixpkgs) | Nix, `nix/overlay.nix` |
+| `firefox/` | Firefox 162.0.1 release tarball (ahead of the pinned nixpkgs, which has 160.0.1) | Nix, `nix/pkgs/firefox.nix` |
 
 ## Submodule queues: `scripts/prepare-third-party.sh`
 
@@ -114,3 +115,27 @@ The nix package also removes the "no Wayland on Darwin" line from `meson.build`,
 | Patch | What / why | Drop when |
 |---|---|---|
 | `001-darwin` | Build on Darwin: `st_mtimespec` for `st_mtim`; dunstify's global `wait` renamed (it collides with libc's `wait()`); no `-lrt`. `linux/input-event-codes.h` comes from `linux-input-headers` | dunst builds on Darwin upstream |
+## firefox
+
+Firefox on Darwin with the GTK 3 Wayland-only toolkit (`docs/firefox-port.md`; findings in `docs/firefox-notes.md`, "Port log"). The convention: `XP_DARWIN`/`XP_MACOSX` keep meaning the Darwin OS and its non-AppKit frameworks, `MOZ_WIDGET_COCOA` means AppKit UI; where a branch also serves iOS, `XP_DARWIN && !MOZ_WIDGET_GTK`. Patches apply after nixpkgs' own two (`136-no-buildconfig`, `133-env-var-for-system-dir`) and the revert of Firefox's macOS 27.2 SDK requirement (commit `4452f4cd`, fetched in `nix/pkgs/firefox.nix` as nixpkgs-unstable does), and are MPL 2.0, as upstream.
+
+**Workflow.** The queue is developed in `build/firefox/` (gitignored), a git repository of the release source: the pristine tarball is one commit, branch `base162` adds nixpkgs' patches and the SDK revert, and each queue patch is one commit on `main162` after it (`main160`/`base` keep the 160.0.1 queue). Build there with `./mach` inside `nix develop .#firefox` (the mozconfig is `nix build .#firefox.mozconfig`); export with `git format-patch -1 --zero-commit --no-signature` per commit, named `NNN-<area>.patch` after the subject's prefix. Every patch has a paragraph of what and why in its commit message.
+
+| Patch | What / why | Drop when |
+|---|---|---|
+| `001-configure` | pkg-config on OSX (GTK, glib, pango, fontconfig, xkbcommon are found through it); `cairo-gtk3-wayland-only` offered on OSX; VAAPI, Vulkan video and V4L2 gated to Linux; no remoting yet (X11 needs X, D-Bus a session bus, the Mac one a CFRunLoop GTK never runs) | Never upstream as is (Mozilla dropped non-Cocoa Mac); carried |
+| `002-wl-shm` | `SHMBufSurfaceRGBA` passed a Mach send right to `wl_shm_create_pool()` as a file descriptor (compiled, sent garbage). On Darwin it now maps an unlinked POSIX shm object (`shm_open`/`shm_unlink`, `ftruncate`, `MAP_SHARED`) | Carried |
+| `003-chains` | The 19 `#if XP_DARWIN … #elif MOZ_WIDGET_GTK` chains, read one by one: GTK key tables (every key was "Unidentified"), `gfxPlatformGtk`, the Wayland WebRender compositors, RFP system font, GPU process default off | Carried |
+| `004-fonts` | Page fonts stay on Core Text (owner, 2026-11-24): the Mac font sources (162 dropped the Core Text shaper: HarfBuzz shapes Mac fonts too), Skia's Core Text ports and cairo's Quartz backend (printing) are built on Darwin; `gfxPlatformGtk` uses `gfxMacPlatformFontList`, the Mac fallback list and variation check; the fontconfig font list and `ScaledFontFontconfig` aren't built; shared-font-list bitmap sizes, oblique skew and Skia's FreeType gamma follow the font backend; `gfxMacFont` no longer casts `gfxPlatformGtk` to `gfxPlatformMac` | Carried |
+| `005-link` | Darwin helpers and frameworks built and linked by OS rather than toolkit: macOS frameworks (and IOSurface) in libxul, `MacHelpers`/`nsMacUtilsImpl`, `nsILocalFileMac`/`CocoaFileUtils`, `nsCocoaFeatures`, `MacAutoreleasePool`, the kqueue timer monitor, `ProcInfo.mm`, the Mac `PoisonIOInterposer`, the network link service, cubeb's CoreAudio run loop and `cubeb_coreaudio_rust`, xpcshell's pool helpers; CGL is the default GL provider only for Cocoa | Carried |
+| `006-gio` | GLib on Darwin has no `GDesktopAppInfo`: its uses are guarded (icon by desktop id, handler app by desktop id, desktop entry status, an app built from a chosen executable) | GLib on Darwin provides desktop app info |
+| `007-startup` | No NSApplication: the AppKit app lifecycle in `nsAppRunner`/`nsEmbedFunctions` (InitializeMacApp, Apple Events, process transform, App Nap, autorelease pools, hidden window, Option-key safe mode, Launch Services process names) moves to `MOZ_WIDGET_COCOA`. Profile and cache in the Linux locations (`decisions.md`, 2026-11-24) | Carried |
+| `008-shortcuts` | Linux keyboard and UI conventions: accel fallback, Alt semantics, F10/Alt menus, Ctrl+click, popup rules; unix `platformKeys`; Fluent `PLATFORM()` is "linux" (via a new `mozbuild::config::MOZ_WIDGET_TOOLKIT`); preprocessed XHTML keysets and menus, the startup components manifest and jar lists; UI prefs in `firefox.js` | Carried |
+| `009-widget` | Shared widget code that meant Cocoa: the generic `CompositorWidget::CreateLocal` (GTK has its own), text recognition, compositor tracking, file-picker access, pinch deltas | Carried |
+| `010-surfaces` | MacIOSurface and everything on it (IOSurface images and textures, NativeLayerCA, CGL, WebGPU IOSurface textures, Metal, VR surfaces) is built for Cocoa only; the guards around its uses follow the toolkit (`XP_DARWIN && !MOZ_WIDGET_GTK`, `MOZ_WIDGET_COCOA`) | Carried; revisit with M4's IOSurface protocol |
+| `011-appkit-services` | The macOS WebAuthn platform authenticator needs an NSWindow anchor: Cocoa-only (authenticator-rs is used, as on Linux); Entra SSO copies strings with MacStringHelpers; `nsLocalHandlerAppMac` is Cocoa's | Carried |
+| `012-wayland-proxy` | `third_party/wayland-proxy` on Darwin: SOCK_CLOEXEC/SOCK_NONBLOCK, `accept4` and MSG_CMSG_CLOEXEC emulated with `fcntl` | Upstream builds it on Darwin |
+| `013-ipc` | Child processes: the parent's Mach `bootstrap_check_in` and the child bundle resolution were Cocoa-keyed (every child failed `bootstrap_look_up`, 0x44e); the browser binary no longer runs as a content process on macOS (the child's GRE dir is derived from the plugin-container.app path) | Carried |
+| `014-ffmpeg` | `IsLinuxHDR()` defined under the same guard as its declaration (needs `MOZ_USE_HWDECODE`, off without VAAPI) | Upstream fixes it (latent for Linux without VAAPI) |
+| `015-bundle` | The macOS `.app` layout is kept (owner's decision): XUL.framework, the child process bundles, the Info.plist bundle, packaging defines and `dependentlibs.list` follow the OS; ChannelPrefs and the DMG helper stay Cocoa's | Carried |
+| `016-buffersurface` | `widget/gtk/BufferSurface.cpp` (new in 162) calls `GdkIsWaylandDisplay()` without including `WidgetUtilsGtk.h`; it only built where unified compilation happened to include it first | Upstream adds the include |

@@ -2,6 +2,14 @@
 
 Newest first. Each entry: what was decided, why, and what it implies. Earlier decisions are recorded in `PROJECT_OUTLINE.md` section 2.
 
+## 2026-12-20: Firefox follows current nixpkgs ahead of the project's nixpkgs pin
+
+**Decision:** `nix/pkgs/firefox.nix` pins Firefox's own source version (162.0.1, what nixpkgs-unstable packages on this date) on top of the pinned nixpkgs' `buildMozillaMach` (which packages 160.0.1), rather than moving the whole flake's nixpkgs. Firefox 162 asks for the macOS 27.2 SDK; the pin has 26.5, so the package reverts that requirement (Firefox commit `4452f4cd`), exactly as nixpkgs-unstable does for SDKs older than 27.2.
+
+**Why:** Updating the flake's nixpkgs would rebuild GTK, the Wayland stack and every package the compositor uses for the sake of one browser. Keeping the toolchain (Rust 1.99.1, clang 23, SDK 26.5) fixed also keeps a Firefox update a patch-queue rebase and nothing else.
+
+**Implications:** Each Firefox release means: bump `version`/`sha512` in `firefox.nix`, rebase the queue (`build/firefox`: a new pristine commit, `base<ver>`, `git rebase --onto`), rerun the chain scan, rebuild, retest. When a Firefox release needs a newer toolchain than the pin has, the flake's nixpkgs must move first (a project-wide change for the owner to schedule).
+
 ## 2026-11-25: dunst for notifications
 
 **Decision (owner):** The session's notification daemon is dunst, not mako (which the owner's Linux config starts).
@@ -15,6 +23,12 @@ Newest first. Each entry: what was decided, why, and what it implies. Earlier de
 **Decision (owner):** The session's clipboard is Wayland's own: between clients, plus primary selection and data-control for tools like `wl-copy`. There is no bridge to the macOS pasteboard.
 
 **Why:** The session is meant to replace the Mac desktop, not sit beside it, and M5 has no pasteboard at all.
+
+## 2026-11-24: Firefox's profile lives where it does on Linux
+
+**Decision:** The session's Firefox (GTK toolkit) keeps its profile and cache in the Linux locations, not in `~/Library`: `~/.mozilla/firefox` if that exists, otherwise `$XDG_CONFIG_HOME/mozilla/firefox` (default `~/.config/mozilla/firefox`), with the cache in `$XDG_CACHE_HOME/mozilla/firefox` (`~/.cache/...`). It is Firefox's own GTK logic, enabled by taking the Unix branches in `nsXREDirProvider` (`patches/firefox/007-startup`).
+
+**Why:** It must be separate from a Mac Firefox's profile (`~/Library/Application Support/Firefox`), which the owner may still run, and the session is Linux in spirit: the same layout as the other Wayland apps' XDG directories, and an existing Linux profile can be copied in as is. `MOZ_APP_DATA` would also work, but would depend on the wrapper.
 
 ## 2026-11-24: Firefox on Darwin keeps the OS as OSX, uses the GTK toolkit and CoreText fonts
 

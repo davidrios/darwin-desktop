@@ -1,0 +1,71 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: David Rios <david.rios.gomes@gmail.com>
+Date: Tue, 24 Nov 2026 15:47:31 -0300
+Subject: [PATCH] wayland-proxy: build on Darwin
+
+third_party/wayland-proxy (Firefox's optional proxy between the browser and
+the compositor) is built with the Wayland toolkit. It used Linux socket
+flags: SOCK_CLOEXEC/SOCK_NONBLOCK in socket() and accept4(), and
+MSG_CMSG_CLOEXEC. On Darwin these are emulated with fcntl() after the call
+(a socket() wrapper and an accept4() built on accept()), and received
+descriptors get FD_CLOEXEC set explicitly. The proxy is otherwise poll()
+based and portable.
+---
+ third_party/wayland-proxy/wayland-proxy.cpp | 37 +++++++++++++++++++++
+ 1 file changed, 37 insertions(+)
+
+diff --git a/third_party/wayland-proxy/wayland-proxy.cpp b/third_party/wayland-proxy/wayland-proxy.cpp
+index deeb9f5fe8..870a4e449a 100644
+--- a/third_party/wayland-proxy/wayland-proxy.cpp
++++ b/third_party/wayland-proxy/wayland-proxy.cpp
+@@ -35,6 +35,38 @@
+ 
+ #include "wayland-proxy.h"
+ 
++#ifdef __APPLE__
++// Darwin has no SOCK_CLOEXEC/SOCK_NONBLOCK socket type flags, no accept4()
++// and no MSG_CMSG_CLOEXEC: set the descriptor flags with fcntl() instead.
++#  define SOCK_CLOEXEC 0x10000000
++#  define SOCK_NONBLOCK 0x20000000
++#  define MSG_CMSG_CLOEXEC 0
++static int SetSocketFlags(int aFd, int aFlags) {
++  if (aFd == -1) {
++    return -1;
++  }
++  if ((aFlags & SOCK_CLOEXEC) && fcntl(aFd, F_SETFD, FD_CLOEXEC) == -1) {
++    close(aFd);
++    return -1;
++  }
++  if ((aFlags & SOCK_NONBLOCK) &&
++      fcntl(aFd, F_SETFL, fcntl(aFd, F_GETFL) | O_NONBLOCK) == -1) {
++    close(aFd);
++    return -1;
++  }
++  return aFd;
++}
++static int DarwinSocket(int aDomain, int aType, int aProtocol) {
++  int flags = aType & (SOCK_CLOEXEC | SOCK_NONBLOCK);
++  return SetSocketFlags(socket(aDomain, aType & ~flags, aProtocol), flags);
++}
++static int accept4(int aFd, struct sockaddr* aAddr, socklen_t* aLen,
++                   int aFlags) {
++  return SetSocketFlags(accept(aFd, aAddr, aLen), aFlags);
++}
++#  define socket DarwinSocket
++#endif
++
+ constexpr const char* stateFlags[] = {
+   "WP:E ",
+   "WP:D ",
+@@ -274,6 +306,11 @@ void WaylandMessage::Read(int aSocket) {
+       mFailed = true;
+       return;
+     }
++#ifdef __APPLE__
++    for (int i = 0; i < filenum; i++) {
++      fcntl(data[i], F_SETFD, FD_CLOEXEC);
++    }
++#endif
+     for (int i = 0; i < filenum; i++) {
+ #ifdef DEBUG
+       int flags = fcntl(data[i], F_GETFL, 0);

@@ -1,0 +1,105 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: David Rios <david.rios.gomes@gmail.com>
+Date: Tue, 24 Nov 2026 14:46:14 -0300
+Subject: [PATCH] Configure: allow the GTK Wayland-only toolkit on Darwin
+
+Let configure accept `--enable-default-toolkit=cairo-gtk3-wayland-only`
+with target.os == OSX, keeping XP_DARWIN/XP_MACOSX (docs/firefox-port.md).
+
+- build/moz.configure/pkg.configure: use pkg-config on OSX. GTK, glib,
+  pango, fontconfig and xkbcommon are found through it. The toolkit option
+  is declared later, so this can't be keyed on the toolkit; a Cocoa build
+  from this tree would want pkg-config only if it enables something that
+  needs it (D-Bus defaults on when pkg-config is in use: pass --disable-dbus).
+- toolkit/moz.configure: offer cairo-gtk3-wayland-only on OSX (no X11).
+- VAAPI and Vulkan video (DRM/DMABuf) and V4L2 (<linux/videodev2.h>) are
+  gated to Linux instead of to the GTK toolkit.
+- MOZ_HAS_REMOTE is off for gtk on Darwin: the X11 remote needs X, the D-Bus
+  one a session bus (--disable-dbus for now), and the Mac one listens on a
+  CFRunLoop that GTK's main loop never runs. Revisit with D-Bus.
+---
+ build/moz.configure/pkg.configure |  5 ++++-
+ toolkit/moz.configure             | 34 +++++++++++++++++++++++--------
+ 2 files changed, 29 insertions(+), 10 deletions(-)
+
+diff --git a/build/moz.configure/pkg.configure b/build/moz.configure/pkg.configure
+index 7cf6b0cc90..24796025bf 100644
+--- a/build/moz.configure/pkg.configure
++++ b/build/moz.configure/pkg.configure
+@@ -10,7 +10,10 @@ def pkg_config(prefixes):
+ 
+ @depends(compile_environment, target)
+ def use_pkg_config(compile_environment, target):
+-    return compile_environment and target.os not in ("WINNT", "OSX", "Android")
++    # OSX uses pkg-config too: the GTK toolkit on Darwin finds GTK, glib,
++    # pango, fontconfig and xkbcommon through it. The toolkit option is
++    # declared later (toolkit/moz.configure), so this can't depend on it.
++    return compile_environment and target.os not in ("WINNT", "Android")
+ 
+ 
+ pkg_config = check_prog(
+diff --git a/toolkit/moz.configure b/toolkit/moz.configure
+index b3ceb31570..8f652343f4 100644
+--- a/toolkit/moz.configure
++++ b/toolkit/moz.configure
+@@ -643,7 +643,8 @@ def toolkit_choices(target):
+     if target.os == "WINNT":
+         return ("cairo-windows",)
+     elif target.os == "OSX":
+-        return ("cairo-cocoa",)
++        # The GTK toolkit on Darwin is Wayland-only (no X11 server here).
++        return ("cairo-cocoa", "cairo-gtk3-wayland-only")
+     elif target.os == "iOS":
+         return ("cairo-uikit",)
+     elif target.os == "Android":
+@@ -752,18 +753,28 @@ set_define("MOZ_WAYLAND", depends_if(wayland_headers)(lambda _: True))
+ 
+ # Hardware-accelerated video decode (VAAPI, Vulkan, V4L2) on Linux
+ # ================================================================
+-set_config("MOZ_ENABLE_VAAPI", True, when=toolkit_gtk)
+-set_define("MOZ_ENABLE_VAAPI", True, when=toolkit_gtk)
++@depends(target, toolkit_gtk)
++def toolkit_gtk_not_darwin(target, toolkit_gtk):
++    # VAAPI and Vulkan video go through DRM/DMABuf, which Darwin lacks.
++    return toolkit_gtk and target.kernel != "Darwin"
++
++
++set_config("MOZ_ENABLE_VAAPI", True, when=toolkit_gtk_not_darwin)
++set_define("MOZ_ENABLE_VAAPI", True, when=toolkit_gtk_not_darwin)
+ 
+-set_config("MOZ_ENABLE_VULKAN_VIDEO", True, when=toolkit_gtk)
+-set_define("MOZ_ENABLE_VULKAN_VIDEO", True, when=toolkit_gtk)
++set_config("MOZ_ENABLE_VULKAN_VIDEO", True, when=toolkit_gtk_not_darwin)
++set_define("MOZ_ENABLE_VULKAN_VIDEO", True, when=toolkit_gtk_not_darwin)
+ 
+ 
+ @depends(target, toolkit_gtk)
+ def v4l2(target, toolkit_gtk):
+     # V4L2 decode is only used in GTK/Linux and generally only appears on
+-    # embedded SOCs.
+-    if target.cpu in ("arm", "aarch64", "riscv64") and toolkit_gtk:
++    # embedded SOCs. It includes <linux/videodev2.h>.
++    if (
++        target.cpu in ("arm", "aarch64", "riscv64")
++        and toolkit_gtk
++        and target.kernel == "Linux"
++    ):
+         return True
+ 
+ 
+@@ -2812,8 +2823,13 @@ with only_when(target_is_windows & compile_environment):
+ # ==============================================================
+ 
+ 
+-@depends(toolkit)
+-def has_remote(toolkit):
++@depends(toolkit, target)
++def has_remote(toolkit, target):
++    # The GTK toolkit on Darwin has no remoting yet: its X11 server needs X,
++    # the D-Bus one needs a session bus, and the Mac one (CFMessagePort)
++    # listens on a CFRunLoop that GTK's main loop never runs.
++    if toolkit == "gtk" and target.kernel == "Darwin":
++        return None
+     if toolkit in ("gtk", "windows", "cocoa"):
+         return True
+ 

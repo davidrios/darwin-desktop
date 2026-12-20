@@ -94,6 +94,9 @@ final: prev: {
           };
         });
 
+    # Firefox on the GTK 3 Wayland-only toolkit (M3; docs/firefox-port.md).
+    firefox-unwrapped = self.callPackage ./pkgs/firefox.nix { inherit (prev) firefox-unwrapped; };
+
     wl-spike = self.callPackage ../spikes/m0-wayland { };
     wl-spike-test = self.callPackage ../spikes/m0-wayland/test.nix { };
   });
