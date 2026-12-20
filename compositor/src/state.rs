@@ -65,7 +65,11 @@ pub struct State {
     pub output: Output,
     /// The output in logical points (the window's content size).
     pub output_size: Size<i32, Logical>,
+    /// Wayland's output scale: logical units to pixels (`hl.monitor`'s
+    /// scale, else macOS's backing scale).
     pub output_scale: f64,
+    /// macOS's backing scale: pixels per point of the window.
+    pub backing: f64,
 
     pub compositor_state: CompositorState,
     pub xdg_shell_state: XdgShellState,
@@ -82,6 +86,9 @@ pub struct State {
 
     /// Keeps the cursor-shape global alive.
     pub _cursor_shape_state: CursorShapeManagerState,
+    /// Kept alive: own the fractional-scale and viewporter globals.
+    pub _fractional_scale_state: smithay::wayland::fractional_scale::FractionalScaleManagerState,
+    pub _viewporter_state: smithay::wayland::viewporter::ViewporterState,
     /// Kept alive: owns the wp_presentation global.
     pub _presentation_state: smithay::wayland::presentation::PresentationState,
     /// What the client under the pointer wants as cursor.
@@ -136,6 +143,8 @@ impl State {
             |_| true,
         );
         let cursor_shape_state = CursorShapeManagerState::new::<State>(&dh);
+        let fractional_scale_state = smithay::wayland::fractional_scale::FractionalScaleManagerState::new::<State>(&dh);
+        let viewporter_state = smithay::wayland::viewporter::ViewporterState::new::<State>(&dh);
         let presentation_state =
             smithay::wayland::presentation::PresentationState::new::<State>(&dh, crate::app::CLOCK_UPTIME_RAW);
 
@@ -181,6 +190,7 @@ impl State {
             output,
             output_size: (0, 0).into(),
             output_scale: 1.0,
+            backing: 1.0,
             compositor_state,
             xdg_shell_state,
             layer_shell_state,
@@ -194,6 +204,8 @@ impl State {
             seat,
             _cursor_shape_state: cursor_shape_state,
             _presentation_state: presentation_state,
+            _fractional_scale_state: fractional_scale_state,
+            _viewporter_state: viewporter_state,
             cursor_status: CursorImageStatus::Named(CursorIcon::Default),
             pointer_location: (0.0, 0.0).into(),
             needs_redraw: true,
@@ -207,21 +219,68 @@ impl State {
         }
     }
 
-    /// The window's content size or backing scale changed.
-    pub fn set_output_size(&mut self, size: Size<i32, Logical>, scale: f64, refresh_mhz: i32) {
-        self.output_size = size;
+    /// The window's size, its backing scale or the output scale changed.
+    /// `pixels` is the drawable's size; the logical size is that over `scale`.
+    pub fn set_output_size(&mut self, pixels: Size<i32, smithay::utils::Physical>, scale: f64, backing: f64, refresh_mhz: i32) {
+        self.output_size = (pixels.to_f64().to_logical(scale)).to_i32_round();
+        let scale_changed = self.output_scale != scale;
         self.output_scale = scale;
-        let mode = Mode { size: size.to_f64().to_physical(scale).to_i32_round(), refresh: refresh_mhz };
-        self.output.change_current_state(
-            Some(mode),
-            Some(Transform::Normal),
-            Some(Scale::Integer(scale.round().max(1.0) as i32)),
-            Some((0, 0).into()),
-        );
+        self.backing = backing;
+        let mode = Mode { size: pixels, refresh: refresh_mhz };
+        // wl_output carries the integer scale rounded up (Smithay); clients
+        // with wp_fractional_scale get the exact one.
+        let wl_scale = if scale.fract() == 0.0 { Scale::Integer(scale as i32) } else { Scale::Fractional(scale) };
+        self.output.change_current_state(Some(mode), Some(Transform::Normal), Some(wl_scale), Some((0, 0).into()));
         self.output.set_preferred(mode);
         self.space.map_output(&self.output, (0, 0));
         smithay::desktop::layer_map_for_output(&self.output).arrange();
+        if scale_changed {
+            self.send_scale_to_all();
+        }
         self.relayout();
+    }
+
+    /// A point in the window's view (AppKit points, y down) in logical units.
+    pub fn view_to_logical(&self, x: f64, y: f64) -> Point<f64, Logical> {
+        let k = self.backing / self.output_scale;
+        (x * k, y * k).into()
+    }
+
+    /// Tells a surface tree the output's scale: the preferred fractional scale
+    /// and the integer buffer scale.
+    fn send_scale(&self, surface: &WlSurface) {
+        use smithay::wayland::compositor::{TraversalAction, with_surface_tree_downward};
+        let scale = self.output_scale;
+        let integer = self.output.current_scale().integer_scale();
+        with_surface_tree_downward(
+            surface,
+            (),
+            |_, _, &()| TraversalAction::DoChildren(()),
+            |surface, states, &()| {
+                smithay::wayland::fractional_scale::with_fractional_scale(states, |fs| fs.set_preferred_scale(scale));
+                smithay::wayland::compositor::send_surface_state(surface, states, integer, Transform::Normal);
+            },
+            |_, _, &()| true,
+        );
+    }
+
+    /// The scale changed: tell every surface (windows, their popups, layers).
+    fn send_scale_to_all(&self) {
+        let mut roots: Vec<WlSurface> = Vec::new();
+        for ws in self.wm.workspaces.values() {
+            for w in ws.windows() {
+                roots.extend(smithay::wayland::seat::WaylandFocus::wl_surface(&w).map(|s| s.into_owned()));
+            }
+        }
+        for layer in smithay::desktop::layer_map_for_output(&self.output).layers() {
+            roots.push(layer.wl_surface().clone());
+        }
+        for root in roots {
+            self.send_scale(&root);
+            for (popup, _) in smithay::desktop::PopupManager::popups_for_surface(&root) {
+                self.send_scale(popup.wl_surface());
+            }
+        }
     }
 
     /// The surface under a point, in drawing order: overlay and top layer
@@ -285,6 +344,12 @@ impl CompositorHandler for State {
 
     fn commit(&mut self, surface: &WlSurface) {
         on_commit_buffer_handler::<Self>(surface);
+        // New surfaces learn the output's scale (sent only when it differs).
+        let (scale, integer) = (self.output_scale, self.output.current_scale().integer_scale());
+        smithay::wayland::compositor::with_states(surface, |states| {
+            smithay::wayland::fractional_scale::with_fractional_scale(states, |fs| fs.set_preferred_scale(scale));
+            smithay::wayland::compositor::send_surface_state(surface, states, integer, Transform::Normal);
+        });
         self.needs_redraw = true;
         if self.layer_commit(surface) {
             self.popups.commit(surface);
@@ -534,6 +599,18 @@ impl WaylandDndGrabHandler for State {
             }
             GrabType::Touch => source.cancel(),
         }
+    }
+}
+
+// ---- wp_fractional_scale ----
+
+impl smithay::wayland::fractional_scale::FractionalScaleHandler for State {
+    /// One output: every surface gets its scale as soon as it asks.
+    fn new_fractional_scale(&mut self, surface: WlSurface) {
+        let scale = self.output_scale;
+        smithay::wayland::compositor::with_states(&surface, |states| {
+            smithay::wayland::fractional_scale::with_fractional_scale(states, |fs| fs.set_preferred_scale(scale));
+        });
     }
 }
 

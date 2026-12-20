@@ -507,6 +507,7 @@ struct Shared {
     animations: BTreeMap<String, AnimationConfig>,
     gestures: Vec<Gesture>,
     window_rules: Vec<crate::rules::WindowRule>,
+    monitors: Vec<MonitorRule>,
     world: World,
     warned: HashSet<String>,
 }
@@ -517,6 +518,17 @@ impl Shared {
             tracing::warn!("config: {what} is not supported yet; ignored");
         }
     }
+}
+
+/// An `hl.monitor` rule. Only the output match and `scale` are used: there
+/// is one output, the compositor's window, whose mode and position macOS
+/// decides.
+#[derive(Clone, Debug, PartialEq)]
+struct MonitorRule {
+    /// `""` (any monitor), a name, or `desc:<description>`.
+    output: String,
+    /// `None` for "auto" or a missing scale.
+    scale: Option<f64>,
 }
 
 /// A dispatcher value (`hl.dsp.*`), passed to `hl.bind` or `hl.dispatch`.
@@ -677,6 +689,18 @@ impl Config {
     }
 
     /// `hl.env` variables, for spawned processes.
+    /// The `hl.monitor` scale for an output, as Hyprland picks the rule: one
+    /// naming the output (by name, or `desc:` and its description) wins over
+    /// the catch-all `output = ""`. `None` without a rule or for "auto".
+    pub fn monitor_scale(&self, name: &str, description: &str) -> Option<f64> {
+        let shared = self.shared.borrow();
+        let named = shared.monitors.iter().rev().find(|m| {
+            m.output == name || m.output.strip_prefix("desc:").is_some_and(|d| d.trim() == description)
+        });
+        let rule = named.or_else(|| shared.monitors.iter().rev().find(|m| m.output.is_empty()))?;
+        rule.scale.filter(|s| s.is_finite() && *s > 0.0)
+    }
+
     pub fn env(&self) -> Vec<(String, String)> {
         self.shared.borrow().env.clone()
     }
@@ -1004,6 +1028,26 @@ fn install_api(lua: &Lua, shared: &Rc<RefCell<Shared>>) -> mlua::Result<()> {
         )?;
     }
 
+    // hl.monitor({ output, mode, position, scale, ... }): output and scale.
+    {
+        let shared = shared.clone();
+        hl.set(
+            "monitor",
+            lua.create_function(move |_, t: Table| {
+                let output = opt_str(&t, "output")?.unwrap_or_default();
+                // Hyprland's examples write the scale as a string ("1.6") or a number.
+                let scale = match t.get::<Value>("scale")? {
+                    Value::Number(n) => Some(n),
+                    Value::Integer(n) => Some(n as f64),
+                    Value::String(s) => s.to_str().ok().and_then(|s| s.trim().parse::<f64>().ok()),
+                    _ => None,
+                };
+                shared.borrow_mut().monitors.push(MonitorRule { output, scale });
+                Ok(())
+            })?,
+        )?;
+    }
+
     // hl.on(event, fn): only "hyprland.start" for now.
     {
         let shared = shared.clone();
@@ -1317,6 +1361,24 @@ mod tests {
     fn default_config_loads() {
         let c = Config::load(Some(Path::new("/nonexistent/hyprland.lua")));
         assert!(!c.shared.borrow().binds.is_empty());
+    }
+
+    #[test]
+    fn monitor_scale_picks_the_named_rule_over_the_catch_all() {
+        let c = load_str(include_str!("../../docs/exampleconfig.lua"));
+        // The owner's config: scale 1.6 for any monitor and for one by description.
+        assert_eq!(c.monitor_scale("darwin-0", "Built-in Retina Display"), Some(1.6));
+        let c = load_str(
+            r#"
+            hl.monitor({ output = "", scale = "1.25" })
+            hl.monitor({ output = "desc:Built-in Retina Display", scale = 2 })
+            hl.monitor({ output = "other", scale = "auto" })
+            "#,
+        );
+        assert_eq!(c.monitor_scale("darwin-0", "Built-in Retina Display"), Some(2.0));
+        assert_eq!(c.monitor_scale("darwin-0", "Some Monitor"), Some(1.25));
+        assert_eq!(c.monitor_scale("other", ""), None);
+        assert_eq!(load_str("").monitor_scale("darwin-0", ""), None);
     }
 
     #[test]

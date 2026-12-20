@@ -1313,6 +1313,13 @@ impl Frame<'_> {
         let pos = self.xform.point(pos);
         let (x, y) = (pos.x * self.scale, pos.y * self.scale);
         let (w, h) = (size.w * self.xform.scale.0 * self.scale, size.h * self.xform.scale.1 * self.scale);
+        // Whole pixels at both edges: at a fractional scale, logical
+        // positions fall between pixels, and a client buffer drawn at its
+        // own pixel size would be resampled (blurred) by a half-pixel shift.
+        let (x, y, w, h) = {
+            let (x0, y0) = (x.round(), y.round());
+            (x0, y0, (x + w).round() - x0, (y + h).round() - y0)
+        };
         let mut quad = Quad::empty();
         quad.dst = self.ndc(x, y, w, h);
         quad.src = [

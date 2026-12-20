@@ -41,7 +41,9 @@ pub fn key(status: &CursorImageStatus) -> CursorKey {
 }
 
 /// The `NSCursor` for a status; `None` means the arrow.
-pub fn ns_cursor(status: &CursorImageStatus) -> Option<Retained<NSCursor>> {
+/// `points_per_unit`: points per logical unit (output scale over backing
+/// scale), since a client cursor's size and hotspot are in logical units.
+pub fn ns_cursor(status: &CursorImageStatus, points_per_unit: f64) -> Option<Retained<NSCursor>> {
     match status {
         CursorImageStatus::Hidden => transparent(),
         CursorImageStatus::Named(icon) => named(*icon),
@@ -59,7 +61,8 @@ pub fn ns_cursor(status: &CursorImageStatus) -> Option<Retained<NSCursor>> {
                 let data = data.lock().unwrap();
                 // A cursor surface without a buffer hides the cursor.
                 let Some(buffer) = data.buffer() else { return transparent() };
-                let scale = data.buffer_scale().max(1) as f64;
+                // Buffer pixels per point.
+                let scale = data.buffer_scale().max(1) as f64 / points_per_unit;
                 with_buffer_contents(buffer, |ptr, len, info| {
                     let alpha = match info.format {
                         wl_shm::Format::Argb8888 => true,
@@ -77,7 +80,7 @@ pub fn ns_cursor(status: &CursorImageStatus) -> Option<Retained<NSCursor>> {
                     }
                     // SAFETY: the extent was checked against the pool's length.
                     let pixels = unsafe { std::slice::from_raw_parts(ptr.add(offset as usize), end - offset as usize) };
-                    let hotspot = NSPoint::new(hotspot.x as f64, hotspot.y as f64);
+                    let hotspot = NSPoint::new(hotspot.x as f64 * points_per_unit, hotspot.y as f64 * points_per_unit);
                     image_cursor(pixels, w as usize, h as usize, stride as usize, alpha, scale, hotspot)
                 })
                 .ok()

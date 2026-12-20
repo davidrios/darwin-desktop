@@ -46,7 +46,7 @@ use smithay::{
         calloop::EventLoop, wayland_protocols::wp::presentation_time::server::wp_presentation_feedback,
         wayland_server::Display,
     },
-    utils::{Logical, Size},
+    utils::{Physical, Size},
     wayland::presentation::Refresh,
 };
 
@@ -72,6 +72,11 @@ pub struct App {
     /// The macOS layout the current keymap was generated from.
     active_layout: Option<String>,
     cursor: Option<CursorKey>,
+    /// The screen is in its native mode for us (`display.rs`), to restore
+    /// when leaving full screen.
+    native_mode: bool,
+    /// What `sync_output` last applied: drawable pixels, output scale, backing scale.
+    output_key: (Size<i32, Physical>, f64, f64),
     window: Retained<NSWindow>,
     view: Retained<CompositorView>,
     display_link: Retained<CADisplayLink>,
@@ -145,22 +150,50 @@ impl App {
         }
     }
 
-    /// Follow the view's size and the window's backing scale.
+    /// Follow the view's size, the window's backing scale and the output
+    /// scale: the drawable is the view in pixels, and the logical output is
+    /// that over the scale (`hl.monitor`, else the backing scale).
     fn sync_output(&mut self) {
         let bounds = self.view.bounds();
-        let size: Size<i32, Logical> = (bounds.size.width.round() as i32, bounds.size.height.round() as i32).into();
-        let scale = self.window.backingScaleFactor();
-        if size == self.state.output_size && scale == self.state.output_scale {
+        let backing = self.window.backingScaleFactor();
+        let pixels: Size<i32, Physical> =
+            ((bounds.size.width * backing).round() as i32, (bounds.size.height * backing).round() as i32).into();
+        let screen = self.window.screen();
+        let description = screen.as_ref().map(|s| s.localizedName().to_string()).unwrap_or_default();
+        let scale = self.state.config.monitor_scale(&self.state.output.name(), &description).unwrap_or(backing);
+        if (pixels, scale, backing) == self.output_key {
             return;
         }
-        let refresh = self.window.screen().map(|s| s.maximumFramesPerSecond()).unwrap_or(60).max(1) as i32 * 1000;
-        self.renderer.layer.setContentsScale(scale);
-        self.renderer.layer.setDrawableSize(CGSize {
-            width: size.w as f64 * scale,
-            height: size.h as f64 * scale,
-        });
-        tracing::debug!("output {}x{} points, scale {scale}, {} Hz", size.w, size.h, refresh / 1000);
-        self.state.set_output_size(size, scale, refresh);
+        self.output_key = (pixels, scale, backing);
+        let refresh = screen.map(|s| s.maximumFramesPerSecond()).unwrap_or(60).max(1) as i32 * 1000;
+        self.renderer.layer.setContentsScale(backing);
+        self.renderer.layer.setDrawableSize(CGSize { width: pixels.w as f64, height: pixels.h as f64 });
+        self.state.set_output_size(pixels, scale, backing, refresh);
+        let logical = self.state.output_size;
+        tracing::info!(
+            "output {}x{} pixels ({description:?}, backing {backing}), scale {scale}: {}x{} logical, {} Hz",
+            pixels.w, pixels.h, logical.w, logical.h, refresh / 1000
+        );
+        // The cursor image's size in points follows the scale.
+        self.cursor = None;
+    }
+
+    /// Entering full screen with an `hl.monitor` scale switches the screen to
+    /// its native mode (`display.rs`); leaving restores it.
+    fn full_screen_changed(&mut self, entered: bool) {
+        if entered {
+            let Some(screen) = self.window.screen() else { return };
+            let description = screen.localizedName().to_string();
+            if self.state.config.monitor_scale(&self.state.output.name(), &description).is_none() {
+                return;
+            }
+            if let Some(id) = crate::display::display_id(&screen) {
+                self.native_mode = crate::display::use_native_mode(id);
+            }
+        } else if self.native_mode {
+            self.native_mode = false;
+            crate::display::restore();
+        }
     }
 
     /// Generate the keymap from the macOS layout and send it to clients.
@@ -194,7 +227,7 @@ impl App {
         if self.cursor.as_ref() == Some(&key) {
             return;
         }
-        let ns = cursor::ns_cursor(&self.state.cursor_status);
+        let ns = cursor::ns_cursor(&self.state.cursor_status, self.state.output_scale / self.state.backing);
         tracing::debug!(?key, image = ns.is_some(), "cursor");
         self.cursor = Some(key);
         // Applied now if the pointer is over the view; cursor rects keep it
@@ -426,7 +459,8 @@ impl CompositorView {
     fn motion(&self, event: &NSEvent) {
         let p = self.convertPoint_fromView(event.locationInWindow(), None);
         with_app(|app| {
-            input::pointer_motion(&mut app.state, (p.x, p.y).into(), event_time(event));
+            let p = app.state.view_to_logical(p.x, p.y);
+            input::pointer_motion(&mut app.state, p, event_time(event));
             app.flush();
         });
     }
@@ -435,7 +469,8 @@ impl CompositorView {
         let p = self.convertPoint_fromView(event.locationInWindow(), None);
         with_app(|app| {
             let time = event_time(event);
-            input::pointer_motion(&mut app.state, (p.x, p.y).into(), time);
+            let p = app.state.view_to_logical(p.x, p.y);
+            input::pointer_motion(&mut app.state, p, time);
             input::pointer_button(&mut app.state, button, pressed, time);
             app.flush();
         });
@@ -509,6 +544,17 @@ fn observe_window(window: &NSWindow) {
             NSWindowDidChangeOcclusionStateNotification,
         ]
     };
+    for (name, entered) in [
+        (unsafe { objc2_app_kit::NSWindowDidEnterFullScreenNotification }, true),
+        (unsafe { objc2_app_kit::NSWindowDidExitFullScreenNotification }, false),
+    ] {
+        let block = RcBlock::new(move |_: NonNull<NSNotification>| {
+            with_app(|app| app.full_screen_changed(entered));
+        });
+        // SAFETY: as below.
+        let observer = unsafe { center.addObserverForName_object_queue_usingBlock(Some(name), Some(window), None, &block) };
+        std::mem::forget(observer);
+    }
     for name in names {
         let block = RcBlock::new(|_: NonNull<NSNotification>| {
             with_app(|_| ());
@@ -666,6 +712,8 @@ pub fn run(mtm: MainThreadMarker, options: Options) {
             keyboard_layout: options.keyboard_layout.clone(),
             active_layout: None,
             cursor: None,
+            output_key: ((0, 0).into(), 0.0, 0.0),
+            native_mode: false,
             window: window.clone(),
             view: view.clone(),
             display_link,

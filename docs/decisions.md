@@ -2,6 +2,12 @@
 
 Newest first. Each entry: what was decided, why, and what it implies. Earlier decisions are recorded in `PROJECT_OUTLINE.md` section 2.
 
+## 2026-11-25: output scale from `hl.monitor`, native display mode while full screen
+
+**Decision:** The output's scale comes from `hl.monitor` (fractional, through `wp_fractional_scale_v1` and `wp_viewporter`), independent of macOS's backing scale; without a rule it stays the backing scale. While full screen with a configured scale, the compositor switches its screen to the native HiDPI mode (1280x800 points at 2x on the MacBook Air's 2560x1600 panel) for itself only (`kCGConfigureForAppOnly`), and restores it on leaving full screen. macOS restores it on exit.
+
+**Why:** The owner's config uses scale 1.6, meant for panel pixels as on Linux (1600x1000 logical). macOS's default mode is already scaled (1440x900 drawn at 2880x1800 and resampled to the panel), so a scale of our own would be resampled twice and look soft. The app-only switch can't outlive the compositor, and it touches nothing while the compositor is a window.
+
 ## 2026-11-25: dunst for notifications
 
 **Decision (owner):** The session's notification daemon is dunst, not mako (which the owner's Linux config starts).

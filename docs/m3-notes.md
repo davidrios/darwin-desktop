@@ -65,4 +65,31 @@ Not done yet:
 - **GStreamer** has only gst-plugins-base on its path: no `pulsesink` yet, so GStreamer apps don't play through PulseAudio.
 - **Noise:** PulseAudio logs a `caps.c` warning at startup (built without capabilities). Harmless.
 
+## Step 4: scaling on the built-in panel (2026-11-25, not yet checked by hand)
+
+| Piece | File | How |
+|---|---|---|
+| `hl.monitor` | `config.rs` | Rules keep `output` and `scale` (a number or a string like `"1.6"`; `"auto"` is no scale). As in Hyprland, a rule naming the output (`darwin-0`, or `desc:` with the screen's name, e.g. "Built-in Retina Display") wins over the catch-all `output = ""`. Mode, position and the rest are ignored: there's one output, and macOS sets its mode. |
+| Output scale | `state.rs`, `app.rs` | The output scale is the config's, or macOS's backing scale without one, and is no longer tied to the backing. The drawable is the view in pixels; the logical output is pixels over the scale. Pointer positions go from view points to logical units (`view_to_logical`: times backing over scale), and so do trackpad scroll deltas, which keeps the hand-tuned scroll speed. `wl_output` carries the scale rounded up (Smithay); the IPC monitor reports the mode in pixels and the exact scale. |
+| Fractional scale, viewporter | `state.rs` | `wp_fractional_scale_v1` and `wp_viewporter` (Smithay). Each commit tells its surface the preferred fractional scale and the integer buffer scale (Smithay sends only changes), and a scale change goes to every surface, hidden workspaces included. The renderer already draws surfaces from Smithay's surface view (viewport source and destination), so viewporter needed nothing there. |
+| Pixel snapping | `render.rs` | Surface quads land on whole pixels at both edges. At 1.6, logical positions fall between pixels, and a client buffer drawn at its own pixel size would otherwise be resampled. |
+| Cursor | `cursor.rs` | A client cursor's size and hotspot are logical: its image is sized in points by scale over backing. |
+| Native display mode | `display.rs`, `app.rs` | macOS's default mode on this panel is 1440x900 points drawn at 2880x1800 and scaled down to the panel's 2560x1600, so a scale of our own would be resampled twice. On entering full screen with an `hl.monitor` scale, the compositor switches its screen to the native HiDPI mode (IOKit's native flag, two pixels per point: 1280x800 at 2x here) with `kCGConfigureForAppOnly`, which macOS undoes when the process exits, crashes included; leaving full screen restores it. At scale 1.6 that's 1600x1000 logical on real panel pixels, as under Hyprland on Linux. |
+
+Not run yet. Expected on the owner's MacBook with their config (scale 1.6 for any monitor), logged at `info` as `output … pixels …, scale …: … logical`:
+- Windowed (macOS mode unchanged): the window's pixels over 1.6.
+- Full screen: the screen blinks into the native mode; `output 2560x1600 pixels … scale 1.6: 1600x1000 logical`. Leaving full screen or quitting restores 1440x900.
+
+To check by hand:
+- Sharp text in GTK 4 apps (they draw at 1.6 through fractional scale) and in VTE; waybar (GTK 3, draws at 2 and is scaled down: slightly softer, as under Hyprland).
+- Clicks land where the pointer is, across the whole screen (the point-to-logical conversion).
+- Cursor size: client cursors about the size they are on Linux at 1.6.
+- Scroll speed unchanged from before.
+- Full screen in and out, and Cmd+Shift+Q from full screen: macOS's mode comes back each time.
+
+Not done yet:
+- Borders, shadows and group bars aren't snapped to pixels (they're drawn antialiased, so fractional edges are soft, not misplaced).
+- GTK 4's cairo renderer at fractional scales: unverified; if it draws at 2 and lets the compositor scale down, text is a little soft.
+- The cursor image's cache key doesn't include the scale, so a client cursor drawn before a scale change keeps its old size until it changes.
+
 Also fixed: `config::tests::load_str` wrote both tests that load the example config to the same temporary file, so they raced when run in parallel (an intermittent failure of `group_helpers_see_the_group`).

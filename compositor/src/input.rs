@@ -253,7 +253,10 @@ pub fn scroll(state: &mut State, event: &NSEvent) {
         // macOS deltas are pixels; clients expect libinput's finger units,
         // which GTK multiplies by 2.5 (MAGIC_SCROLL_FACTOR). Scale to match,
         // times Hyprland's `input.touchpad.scroll_factor`.
-        let factor = TOUCHPAD_SCROLL_SCALE * state.config.settings.touchpad_scroll_factor;
+        // The deltas are in points: in logical units at the output's scale
+        // (1 at macOS's own scale, 1.25 at scale 1.6 on a 2x screen).
+        let to_logical = state.backing / state.output_scale;
+        let factor = TOUCHPAD_SCROLL_SCALE * state.config.settings.touchpad_scroll_factor * to_logical;
         let (dx, dy) = (dx * factor, dy * factor);
         frame = AxisFrame::new(time).source(AxisSource::Finger);
         if dx != 0.0 {

@@ -15,6 +15,7 @@ mod groups;
 mod dwindle;
 mod capture;
 mod cursor;
+mod display;
 mod input;
 mod ipc;
 mod keymap;
